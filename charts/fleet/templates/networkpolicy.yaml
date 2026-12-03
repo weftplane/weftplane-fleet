@@ -1,0 +1,45 @@
+# §7.6 fleet controller: default-deny mesh member. Ingress ONLY from
+# the Core pod selector on 9443 (§5.9 internal API; nothing else dials
+# Fleet); egress to apiserver 443 and Core 9443 (pre-flight client).
+# Postgres: none needed — CRD-only.
+{{- if .Values.networkPolicy.enabled }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "weftplane-fleet.name" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "weftplane-fleet.labels" . | nindent 4 }}
+spec:
+  policyTypes: [Ingress, Egress]
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: {{ include "weftplane-fleet.name" . }}
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Values.networkPolicy.coreNamespace }}
+          podSelector:
+            {{- toYaml .Values.coreSelector | nindent 12 }}
+      ports:
+        - { protocol: TCP, port: 9443 }
+  egress:
+    - to:
+        - ipBlock: { cidr: 0.0.0.0/0 } # kube-apiserver Service CIDR — tightened by the installer
+      ports:
+        - { protocol: TCP, port: 443 }
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Values.networkPolicy.coreNamespace }}
+      ports:
+        - { protocol: TCP, port: 9443 }
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+      ports:
+        - { protocol: UDP, port: 53 }
+        - { protocol: TCP, port: 53 }
+{{- end }}

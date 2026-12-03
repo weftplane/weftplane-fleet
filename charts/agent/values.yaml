@@ -1,0 +1,74 @@
+# Agent chart values (design-fleet §9.1). hub.endpoint and the pinned-egress
+# CIDRs are REQUIRED — template-time `required` guards make install fail
+# without them.
+
+replicaCount: 1
+
+image:
+  repository: ghcr.io/weftplane/weftplane-agent
+  tag: ""            # defaults to v-prefixed .Chart.AppVersion; production installs pin a digest
+  pullPolicy: IfNotPresent
+
+hub:
+  endpoint: ""       # REQUIRED host:9443 — TLS-passthrough ingress to Core
+  ca:
+    configMapRef:
+      name: weftplane-platform-ca
+      key: ca.crt
+
+cluster:
+  name: ""           # "" ⇒ read from the bootstrap Secret
+  bootstrapSecretRef:
+    name: weftplane-bootstrap
+    key: token
+
+# Persisted agent credential (issued client cert/key + refreshed CA).
+# REQUIRES a default StorageClass (or credentials.storageClass) with a
+# dynamic provisioner — Kind's default (standard-rwo/local-path) covers T2.
+# The burned one-time bootstrap token makes re-issuance on a new node
+# impossible, so the credential MUST survive pod reschedules; emptyDir is
+# not an option. PV reclaim policy follows the StorageClass (Retain keeps
+# the credential after uninstall; Delete reclaims it).
+credentials:
+  storageClass: ""   # "" ⇒ cluster default StorageClass
+  accessModes: [ReadWriteOnce]
+  size: 1Mi
+
+capabilities: [log-proxy]
+defenseProbe:
+  enabled: false     # gates the webhook-config read rule
+
+# Trust root: pinned cosign PUBLIC keys the agent
+# verifies deliveries against. Dual-key rotation overlap — the secret
+# carries {current, next}; fleet signs with current during the 30-day
+# window and the verifier accepts either. Volume-mounted 0400 from a
+# Secret, never hub-delivered, never env (§5). The secret MUST carry every
+# key in `keys` before install/upgrade (a missing file fails the agent at
+# boot — fail-closed). Empty secretName = observe mode (R3
+# enforce-when-pinned: signature-bearing deliveries WARN and pass).
+signerKeys:
+  secretName: ""
+  mountPath: /var/run/weftplane/signer
+  keys: [cosign.pub, cosign.next.pub]
+
+networkPolicy:
+  # Egress pinned by default (§7.6 / S-fleet-2.1). The two CIDR rules are
+  # REQUIRED unless allowAnyEgress is true.
+  allowAnyEgress: false
+  apiserverCidr: ""  # kube-apiserver Service/ClusterIP CIDR (chart-computed by installer)
+  apiserverPort: 443 # in-cluster Service port; kind-style hosts DNAT to 6443 post-DNAT
+  hubCidr: ""        # CIDR of hub.endpoint
+  hubPort: 9443
+
+managedNamespacePrefix: wp-
+
+# wp-* namespaces the chart pre-creates RoleBindings in (§7.3, S-fleet-2.2 —
+# the agent NEVER writes bindings; the namespace-creation hook covers the rest).
+# MUST list every wp-* namespace that will receive delivered work at install
+# time: the agent cannot create RoleBindings itself (§7.3), so SSA into a
+# namespace missing from this list fails with Forbidden.
+rolebindingNamespaces: []
+
+resources:
+  requests: { cpu: 50m, memory: 64Mi }
+  limits: { cpu: 500m, memory: 256Mi }

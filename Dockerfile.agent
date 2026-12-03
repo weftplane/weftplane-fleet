@@ -1,0 +1,22 @@
+# Weft Agent image: static Go build into a distroless runtime (§7.7 — one
+# image per binary; agent ≠ fleet).
+# Base digests pinned (baseline = weftplane-gate Phase 1, review L-1).
+
+# --- build ---
+FROM --platform=$BUILDPLATFORM golang:1.27-alpine@sha256:70bd7ddea8b6cbe5d6943cde279d6b67feb10cc924fb9100d1d8757c1575b280 AS build
+WORKDIR /src
+ARG TARGETOS
+ARG TARGETARCH
+COPY go.mod go.sum* ./
+COPY cmd/ cmd/
+COPY internal/ internal/
+COPY agent/ agent/
+RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath -ldflags='-s -w' -o /out/weft-agent ./cmd/agent
+
+# --- run ---
+# Distroless + nonroot. NO EXPOSE: the agent is egress-only (§3.1 — zero
+# inbound); probes are exec (§9.1), configured in charts/agent.
+FROM gcr.io/distroless/static-debian12:nonroot@sha256:afa5c872c891853ca7fcf1f12c3edb23f7eeef36189728842dd51042ff57f7ab
+COPY --from=build /out/weft-agent /weft-agent
+USER nonroot:nonroot
+ENTRYPOINT ["/weft-agent"]

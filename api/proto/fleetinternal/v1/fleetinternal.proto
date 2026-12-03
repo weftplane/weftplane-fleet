@@ -1,0 +1,57 @@
+// Fleet internal API (envision/design-fleet.md §5.9): the Core→Fleet
+// hub-to-spoke surface, served by Fleet on 9443, caller pinned to sa/core
+// (S1.4). All traffic is Core→Fleet except the one outbound client — the
+// Gate pre-flight (D-fleet-04) — which lives on Core's side (AMEND-fleet-3).
+syntax = "proto3";
+
+package weftplane.fleet.v1;
+
+import "controlstream/v1/controlstream.proto";
+
+option go_package = "github.com/weftplane/weftplane-fleet/internal/fleetinternalv1;fleetinternalv1";
+
+// ClusterRegistry.Update — Core→Fleet lifecycle sync (D-fleet-01): register /
+// label change / retire / revoke / full resync. Populates the placement
+// projection; a revoke removes the cluster from placement and pauses its
+// rollouts.
+service ClusterRegistry {
+  rpc Update(ClusterUpdate) returns (ClusterUpdateResponse);
+}
+
+// DesiredState.GetCurrent — delivery pull (AMEND-fleet-2): called by Core's
+// AgentFleet-aware projector on informer events and on resync-on-gap.
+// Deterministic: repeated calls return the identical payload + revision until
+// the source generation changes.
+service DesiredState {
+  rpc GetCurrent(GetCurrentRequest) returns (GetCurrentResponse);
+}
+
+// StatusIngest.Report — status fan-in (AMEND-fleet-4, D-fleet-12): Core
+// relays agent frames; Fleet writes AgentFleet.status.perCluster (sole
+// writer).
+service StatusIngest {
+  rpc Report(StatusReportRequest) returns (StatusReportResponse);
+}
+
+message ClusterUpdate {
+  string op = 1;       // "register" | "label-change" | "retire" | "revoke" | "resync"
+  string cluster = 2;  // iam.clusters.name — Fleet registry name
+  map<string, string> labels = 3;  // iam.clusters.labels — the single label source
+  string status = 4;   // connected | registered | unreachable | retired
+}
+message ClusterUpdateResponse {}
+
+message GetCurrentRequest {
+  string cluster = 1;
+}
+message GetCurrentResponse {
+  uint64 revision = 1;
+  bytes manifest_set = 2;   // rendered CR set (canonical YAML stream, gzip)
+  string digest_set = 3;
+  string signature_ref = 4;
+}
+message StatusReportRequest {
+  string cluster = 1;  // cert identity of the reporting agent (S1.3) — must equal report's cluster
+  weftplane.controlstream.v1.StatusReport report = 2;  // relayed agent frame
+}
+message StatusReportResponse {}

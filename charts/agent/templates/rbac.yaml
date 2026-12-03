@@ -1,0 +1,97 @@
+# §7.3 exact verb table. Secrets: NONE — the agent never reads Secrets
+# (kubelet resolves every secretKeyRef; pinned public keys arrive via
+# ConfigMap). Cluster-scoped rules are read-only; all writes are wp-*
+# namespaced, bound per namespace via chart-pre-created RoleBindings —
+# the agent never writes RoleBindings (S-fleet-2.2).
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ include "weftplane-agent.name" . }}
+  labels:
+    {{- include "weftplane-agent.labels" . | nindent 4 }}
+rules:
+  # Cluster-scoped, read-only: wp-* discovery (+ probe rule, chart-gated).
+  - apiGroups: [""]
+    resources: [namespaces]
+    verbs: [get, list, watch]
+  {{- if .Values.defenseProbe.enabled }}
+  - apiGroups: [admissionregistration.k8s.io]
+    resources: [validatingwebhookconfigurations]
+    verbs: [get, list, watch]
+  {{- end }}
+  # wp-* namespaced: SSA apply + prune of the delivered CR set (§7.3) and
+  # the per-CR conditions relay (ruling C reads status.conditions via plain
+  # get — no /status verb).
+  - apiGroups: [agents.weftplane.io]
+    resources: [agentreleases, agentdefinitions, mpcartifacts, agentskills, agentprompts]
+    verbs: [get, list, watch, create, update, patch, delete]
+  # Chart-pre-created bindings: read-only, local audit only (S-fleet-2.2).
+  - apiGroups: [rbac.authorization.k8s.io]
+    resources: [rolebindings]
+    verbs: [get]
+  # Log-stream scoping (S3.15).
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [get, list, watch]
+  - apiGroups: [""]
+    resources: [pods/log]
+    verbs: [get]
+---
+# Own-namespace state (§3.4.4) + leader election lease.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "weftplane-agent.name" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "weftplane-agent.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: [configmaps]
+    verbs: [get, list, watch, create, update, patch]
+  - apiGroups: [coordination.k8s.io]
+    resources: [leases]
+    verbs: [get, list, watch, create, update, patch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "weftplane-agent.name" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "weftplane-agent.labels" . | nindent 4 }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "weftplane-agent.name" . }}
+    namespace: {{ .Release.Namespace }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "weftplane-agent.name" . }}
+{{- range .Values.rolebindingNamespaces }}
+{{- $ns := toString . }}
+{{- if and (ne $ns "") (ne $ns $.Release.Namespace) }}
+---
+# Pre-created per wp-* namespace; the agent cannot create bindings itself
+# (§7.3 — a roleRef cannot be constrained by RBAC, so agent-writable
+# bindings would permit binding any ClusterRole). The release namespace is
+# skipped: the own-ns RoleBinding above already covers it, and a second
+# same-named binding would collide over an immutable roleRef (SSA rejects
+# the install in either apply order).
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "weftplane-agent.name" $ }}
+  namespace: {{ $ns }}
+  labels:
+    {{- include "weftplane-agent.labels" $ | nindent 4 }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "weftplane-agent.name" $ }}
+    namespace: {{ $.Release.Namespace }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ include "weftplane-agent.name" $ }}
+{{- end }}
+{{- end }}

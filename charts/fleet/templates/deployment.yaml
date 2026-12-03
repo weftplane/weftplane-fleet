@@ -1,0 +1,101 @@
+{{- if gt (int .Values.replicaCount) 1 }}
+{{- if not .Values.leaderElection.enabled }}
+{{- fail "replicaCount > 1 requires leaderElection.enabled: the 2-replica protocol (leader gate + sink replay + shared state) is NOT implemented — a gate alone still drops follower-landed StatusIngest. Scale 1 or implement the full protocol (see the leader-gate ledger line)." }}
+{{- end }}
+{{- end }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "weftplane-fleet.name" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "weftplane-fleet.labels" . | nindent 4 }}
+spec:
+  replicas: {{ .Values.replicaCount }}
+  strategy:
+    type: RollingUpdate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: {{ include "weftplane-fleet.name" . }}
+  template:
+    metadata:
+      labels:
+        {{- include "weftplane-fleet.labels" . | nindent 8 }}
+    spec:
+      serviceAccountName: {{ include "weftplane-fleet.name" . }}
+      # fsGroup pairs with the secret defaultModes below: the container runs
+      # nonroot (65532) and the kubelet adds group-read to 0400 secret files.
+      securityContext:
+        fsGroup: 65532
+      containers:
+        - name: fleet
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default (printf "v%s" .Chart.AppVersion) }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          # AgentFleet is namespaced: the watch scope is the release
+          # namespace (the RBAC Role's ns) unless fleetNamespace overrides.
+          args:
+            - -fleet-namespace
+            - {{ .Values.fleetNamespace | default .Release.Namespace | quote }}
+            - -state-configmap
+            - {{ include "weftplane-fleet.name" . }}-state
+          ports:
+            - name: api
+              containerPort: 9443
+            - name: ops
+              containerPort: 8081
+          env:
+            # Signing key path: the 0400 secret file the
+            # volume below mounts. Without it ships carry an empty
+            # signature_ref that pinned agents refuse.
+            - name: FLEET_SIGNING_KEY_PATH
+              value: {{ .Values.signingKey.mountPath }}/cosign.key
+            {{- if or .Values.extraEnv .Values.apiTLS.existingSecret }}
+            {{- range $k, $v := .Values.extraEnv }}
+            - name: {{ $k }}
+              value: {{ $v | quote }}
+            {{- end }}
+            {{- with .Values.apiTLS.existingSecret }}
+            - name: FLEET_API_TLS_CERT
+              value: {{ $.Values.apiTLS.mountPath }}/{{ $.Values.apiTLS.certKey }}
+            - name: FLEET_API_TLS_KEY
+              value: {{ $.Values.apiTLS.mountPath }}/{{ $.Values.apiTLS.keyKey }}
+            {{- with $.Values.apiTLS.clientCAKey }}
+            - name: FLEET_API_CLIENT_CA
+              value: {{ $.Values.apiTLS.mountPath }}/{{ . }}
+            {{- end }}
+            {{- end }}
+          {{- end }}
+          volumeMounts:
+            - name: signing-key
+              mountPath: {{ .Values.signingKey.mountPath }}
+              readOnly: true
+            {{- with .Values.apiTLS.existingSecret }}
+            - name: api-tls
+              mountPath: {{ $.Values.apiTLS.mountPath }}
+              readOnly: true
+            {{- end }}
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          livenessProbe:
+            httpGet: { path: /healthz, port: ops }
+            initialDelaySeconds: 10
+            periodSeconds: 15
+          readinessProbe:
+            httpGet: { path: /readyz, port: ops }
+            initialDelaySeconds: 5
+            periodSeconds: 10
+      volumes:
+        # Signing key is volume-mounted, never env and never RBAC-read (§7.7).
+        - name: signing-key
+          secret:
+            secretName: {{ .Values.signingKey.secretName }}
+            defaultMode: 0400
+            items:
+              - key: {{ .Values.signingKey.key }}
+                path: cosign.key
+        {{- with .Values.apiTLS.existingSecret }}
+        - name: api-tls
+          secret:
+            secretName: {{ . }}
+            defaultMode: 0400
+        {{- end }}

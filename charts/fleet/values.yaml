@@ -1,0 +1,69 @@
+# Fleet chart values (design-fleet §9.1).
+
+# Single active replica: fleet state (the registry projection, shipped
+# payloads, per-run snapshots) lives in one pod's memory mirrored to the
+# state ConfigMap. 2 replicas are NOT supported without the full protocol —
+# a leader gate alone still drops follower-landed StatusIngest — and the
+# template fails a render that sets replicaCount > 1 without explicitly
+# flipping leaderElection.enabled (which is not implemented; the render
+# guard exists so nobody walks into it silently).
+replicaCount: 1
+leaderElection:
+  enabled: false
+
+# State ConfigMap (weftplane-fleet-state): rendered EMPTY next to the
+# release; the binary loads it at boot and writes it best-effort. Deleting
+# it resets fleet state — registry rows are gone and clusters must be
+# re-seeded via ClusterRegistry/Update (fleet RBAC is get/patch/update on
+# the name, it cannot recreate the object). A ConfigMap is namespace-
+# readable and carries NO secrets: never place secret material in
+# AgentFleet values (secretKeyRef is the only secret path).
+
+image:
+  repository: ghcr.io/weftplane/weftplane-fleet
+  tag: "" # defaults to v-prefixed .Chart.AppVersion; production installs pin a digest
+  pullPolicy: IfNotPresent
+
+# Cosign signing key: volume-mounted from a Secret, NEVER an env value and
+# never RBAC-read (§7.2, §7.7, S-core-3.8 pattern). The chart only mounts
+# it; the key material is provisioned out-of-band.
+signingKey:
+  secretName: weftplane-fleet-signing-key
+  key: cosign.key
+  mountPath: /var/run/weftplane/signing
+
+# Internal API TLS (§5.9): server cert + client CA volume-mounted from a
+# Secret; unset = plaintext internal listener (dev only, logs loudly). The
+# in-process sa/core caller pin refuses every caller without verified
+# chains, so TLS installs REQUIRE the client CA — the binary refuses to
+# boot a keypair without one, and clientCAKey defaults to the secret's
+# ca.crt (the weftplane-fleet-tls mint carries it).
+apiTLS:
+  existingSecret: ""
+  certKey: tls.crt
+  keyKey: tls.key
+  clientCAKey: ca.crt
+  mountPath: /etc/weftplane/fleet-tls
+
+# Plain env passthrough (name → value): dev-only knobs such as
+# FLEET_DEV_PREFLIGHT_ALLOW ride here; production installs leave it unset.
+extraEnv: {}
+
+# AgentFleet watch scope. Empty ⇒ the release namespace, which is also where
+# the RBAC Role applies — override only when the CRs deliberately live
+# elsewhere and RBAC is provisioned to match.
+fleetNamespace: ""
+
+# Core internal API for the pre-flight client — ingress from
+# Core is allowed via networkPolicy.coreSelector.
+coreSelector: # pod labels of Core in weftplane-system
+  matchLabels:
+    app.kubernetes.io/name: weftplane-core
+
+networkPolicy:
+  enabled: true
+  coreNamespace: weftplane-system
+
+resources:
+  requests: { cpu: 100m, memory: 128Mi }
+  limits: { cpu: "1", memory: 512Mi }

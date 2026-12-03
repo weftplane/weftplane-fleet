@@ -1,0 +1,16 @@
+apiVersion: agents.weftplane.io/v1alpha1
+kind: AgentFleet
+metadata:
+  labels:
+    app.kubernetes.io/part-of: weftplane
+  name: sample-fleet
+  namespace: ai-agents
+spec:
+  placement:
+    clusterSelector:
+      matchLabels:
+        region: eu-west
+  releaseRef:
+    name: sample-release
+status:
+  observedGeneration: 0

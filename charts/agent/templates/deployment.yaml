@@ -1,0 +1,118 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "weftplane-agent.name" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "weftplane-agent.labels" . | nindent 4 }}
+spec:
+  replicas: {{ .Values.replicaCount }}
+  strategy:
+    type: Recreate # single writer for fleet state (§9.2)
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: {{ include "weftplane-agent.name" . }}
+  template:
+    metadata:
+      labels:
+        {{- include "weftplane-agent.labels" . | nindent 8 }}
+    spec:
+      serviceAccountName: {{ include "weftplane-agent.name" . }}
+      automountServiceAccountToken: true
+      # fsGroup makes the kubelet-created credentials volume group-writable
+      # for the distroless nonroot UID 65532 — without it PersistIssued fails
+      # after registration and the burned one-time bootstrap token leaves the
+      # agent crash-looping. Also chowns 0400 signer-key mounts to 65532 and
+      # ORs in group-read (same pairing as the fleet chart's 0400 secrets).
+      securityContext:
+        fsGroup: 65532
+      containers:
+        - name: agent
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default (printf "v%s" .Chart.AppVersion) }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          # Egress-only: NO container ports (§3.1 — zero inbound).
+          args:
+            - -hub-endpoint={{ required "hub.endpoint is required" .Values.hub.endpoint }}
+            {{- if .Values.cluster.name }}
+            - -cluster-name={{ .Values.cluster.name }}
+            {{- end }}
+            - -bootstrap-token-path=/var/run/weftplane/bootstrap/token
+            - -ca-path=/var/run/weftplane/ca/ca.crt
+            - -issued-ca-path=/var/run/weftplane/agent/ca.crt
+            - -cert-path=/var/run/weftplane/agent/tls.crt
+            - -key-path=/var/run/weftplane/agent/tls.key
+            - -state-namespace={{ .Release.Namespace }}
+            - -state-configmap={{ include "weftplane-agent.name" . }}-state
+            - -managed-namespace-prefix={{ .Values.managedNamespacePrefix }}
+            {{- with .Values.signerKeys.secretName }}
+            {{- range $.Values.signerKeys.keys }}
+            - -signer-path={{ $.Values.signerKeys.mountPath }}/{{ . }}
+            {{- end }}
+            {{- end }}
+          volumeMounts:
+            - name: bootstrap-token
+              mountPath: /var/run/weftplane/bootstrap
+              readOnly: true
+            - name: platform-ca
+              mountPath: /var/run/weftplane/ca
+              readOnly: true
+            {{- with .Values.signerKeys.secretName }}
+            - name: signer-keys
+              mountPath: {{ $.Values.signerKeys.mountPath }}
+              readOnly: true
+            {{- end }}
+            # Issued credential persists here across restarts AND pod
+            # reschedules (§3.4.1): the one-time bootstrap token burns at
+            # first issuance, so re-issuance on a new node is refused — the
+            # credential must survive every pod move, hence a PVC.
+            - name: credentials
+              mountPath: /var/run/weftplane/agent
+              readOnly: false
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          # Exec probes only (§3.4.6, §9.3) — there are no ports to probe.
+          # Telemetry-only: probeState always exits 0 (the state name is the
+          # signal; a bootstrapping agent must not be probe-killed), so the
+          # thresholds never restart the pod. The probe re-parses flags (the
+          # positional stops flag parsing), so the state coordinates ride the
+          # probe argv explicitly.
+          livenessProbe:
+            exec:
+              command: ["/weft-agent", "probe", "-state-namespace={{ .Release.Namespace }}", "-state-configmap={{ include "weftplane-agent.name" . }}-state"]
+            initialDelaySeconds: 10
+            periodSeconds: 30
+            failureThreshold: 3
+          readinessProbe:
+            exec:
+              command: ["/weft-agent", "probe", "-state-namespace={{ .Release.Namespace }}", "-state-configmap={{ include "weftplane-agent.name" . }}-state"]
+            initialDelaySeconds: 5
+            periodSeconds: 15
+      volumes:
+        - name: bootstrap-token
+          secret:
+            secretName: {{ .Values.cluster.bootstrapSecretRef.name }}
+            items:
+              - key: {{ .Values.cluster.bootstrapSecretRef.key }}
+                path: token
+        - name: platform-ca
+          configMap:
+            name: {{ .Values.hub.ca.configMapRef.name }}
+            items:
+              - key: {{ .Values.hub.ca.configMapRef.key }}
+                path: ca.crt
+        - name: credentials
+          persistentVolumeClaim:
+            claimName: {{ include "weftplane-agent.name" . }}-credentials
+        {{- with .Values.signerKeys.secretName }}
+        # Pinned trust root: 0400 secret mount, travels with the
+        # chart, never hub-delivered.
+        - name: signer-keys
+          secret:
+            secretName: {{ . }}
+            defaultMode: 0400
+            items:
+              {{- range $.Values.signerKeys.keys }}
+              - key: {{ . }}
+                path: {{ . }}
+              {{- end }}
+        {{- end }}
