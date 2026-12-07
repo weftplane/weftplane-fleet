@@ -1,10 +1,11 @@
 # SignatureRef Contract — cosign verification of the fleet digest-set at the agent
 
-Status: Current — v1.0.0. Implementation is governed by the signing decision
-in docs/design-fleet.md (§7.5, §12) and the platform signature-verification
-and air-gap requirements. This document
-pins the exact bytes so fleet (signer), agent (verifier), and any future
-re-implementation can never drift.
+> Fleet contract record. Implementation is governed by the signing decision
+> in [docs/design-fleet.md](https://github.com/weftplane/weftplane-fleet/blob/main/docs/design-fleet.md)
+> (§7.5, §12) and the platform signature-verification and air-gap
+> requirements ([design-platform.md](https://github.com/weftplane/weftplane/blob/main/docs/design-platform.md)).
+> This document pins the exact bytes so fleet (signer), agent (verifier),
+> and any future re-implementation can never drift.
 
 ## 1. Threat and close
 

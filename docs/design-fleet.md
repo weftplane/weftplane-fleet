@@ -1,27 +1,19 @@
 # Weftplane Fleet — Design
 
-| Field | Value |
-|---|---|
-| Document | `design-fleet.md` |
-| Status | Current — v1.0.0 |
-| Scope | Multi-cluster placement & rollout (AgentFleet controller), the Weft Agent (`weftplane-agent`), and contract **C7**: the Weft Agent registration + control-stream protocol |
-| Contract ownership | **C7** — Weft Agent registration + control-stream protobuf (§5) |
-| Parent | `design-platform.md` |
-| Siblings | `design-core.md`, `design-operator.md`, `design-gate.md`, `design-gateway.md`, `design-lens.md` |
-| Decision log | §12 |
+> Design record for weftplane-fleet. Platform-wide context: [design-platform.md](https://github.com/weftplane/weftplane/blob/main/docs/design-platform.md). Sibling records: [design-core.md](https://github.com/weftplane/weftplane-core/blob/main/docs/design-core.md), [design-operator.md](https://github.com/weftplane/weftplane-operator/blob/main/docs/design-operator.md), [design-gate.md](https://github.com/weftplane/weftplane-gate/blob/main/docs/design-gate.md), [design-gateway.md](https://github.com/weftplane/weftplane-gateway/blob/main/docs/design-gateway.md), [design-lens.md](https://github.com/weftplane/weftplane-lens/blob/main/docs/design.md).
 
 ---
 
 ## 1. Purpose
 
-Fleet (`weftplane-fleet` repo) is the multi-cluster placement and rollout component. Per `design-platform.md` §6.1 it owns the **cluster registry for placement, rollout across clusters, and Weft Agent lifecycle**, and per the design-platform contract index it owns contract **C7**: the Weft Agent registration + control-stream protobuf. This document fixes four things no other document may redefine:
+Fleet (`weftplane-fleet` repo) is the multi-cluster placement and rollout component. Per [design-platform.md](https://github.com/weftplane/weftplane/blob/main/docs/design-platform.md) §6.1 it owns the **cluster registry for placement, rollout across clusters, and Weft Agent lifecycle**, and per the design-platform contract index it owns contract **C7**: the Weft Agent registration + control-stream protobuf. This document fixes four things no other document may redefine:
 
 1. **The AgentFleet controller** — placement of a source `AgentRelease` across Fleet-registered clusters (label selectors + per-cluster overrides), staged rollout waves, abort, and per-cluster status aggregation into `AgentFleet.status.perCluster` (schema: `design-operator.md` §4.7).
-2. **The Weft Agent** (`weftplane-agent`) — the egress-only connector deployed in each workload cluster (T2/T3): bootstrap/join, rendered-manifest apply with signature verification (§7.5), status/log fan-in, and local state + resume. It has **no inbound ports** — the platform trust-boundary rule (`design-platform.md` §4) is a hard requirement.
+2. **The Weft Agent** (`weftplane-agent`) — the egress-only connector deployed in each workload cluster (T2/T3): bootstrap/join, rendered-manifest apply with signature verification (§7.5), status/log fan-in, and local state + resume. It has **no inbound ports** — the platform trust-boundary rule ([design-platform.md](https://github.com/weftplane/weftplane/blob/main/docs/design-platform.md) §4) is a hard requirement.
 3. **C7 — the control-stream protocol**: transport, registration handshake, per-cluster credential authn, message envelope (CloudEvents `io.weftplane.*` + `wefteventversion`), monotonic per-cluster revisions, back-pressure/disconnect/reconnect/resume (§5).
 4. **The delivery seam between Fleet and Core's hub**: Core's hub (`design-core.md` §3.3) is the endpoint and the delivery log; Fleet is the producer of per-cluster desired state. The direction of all Fleet↔Core traffic is fixed in §5.9 and honors the `design-core.md` rule that Fleet never calls Core (scoped to desired-state dispatch; the single documented exception is the Gate pre-flight path, §5.9).
 
-Trust posture is inherited from `design-platform.md` §4: the network is untrusted, workload clusters are egress-only, authorization is deny-by-default at every enforcement point (design-platform.md §8), and a Weft Agent authenticated as cluster X may receive desired state only for X and publish status only for X (per-cluster authorization, §5.1).
+Trust posture is inherited from [design-platform.md](https://github.com/weftplane/weftplane/blob/main/docs/design-platform.md) §4: the network is untrusted, workload clusters are egress-only, authorization is deny-by-default at every enforcement point ([design-platform.md](https://github.com/weftplane/weftplane/blob/main/docs/design-platform.md) §8), and a Weft Agent authenticated as cluster X may receive desired state only for X and publish status only for X (per-cluster authorization, §5.1).
 
 Non-goals: Fleet does not evaluate policy (Gate, C5 — Fleet only *sequences* on pre-flight verdicts), does not store artifacts (Registry), does not render runtime children (the workload-cluster Operator does, per `design-operator.md` §3.5), and never executes anything (a platform non-goal).
 
@@ -31,8 +23,8 @@ Non-goals: Fleet does not evaluate policy (Gate, C5 — Fleet only *sequences* o
 
 | # | Goal |
 |---|---|
-| G-F1 | Place any `AgentRelease` (by digest pin, design-platform.md §5.1) onto the cluster set selected by an `AgentFleet`, with per-cluster overrides merged deterministically. |
-| G-F2 | Deliver per-cluster desired state with monotonic revisions: no lost updates, no regressions, resume across agent restarts and hub replica churn (SLO: control-stream propagation p95 < 2 s end-to-end, design-platform.md §11). |
+| G-F1 | Place any `AgentRelease` (by digest pin, [design-platform.md](https://github.com/weftplane/weftplane/blob/main/docs/design-platform.md) §5.1) onto the cluster set selected by an `AgentFleet`, with per-cluster overrides merged deterministically. |
+| G-F2 | Deliver per-cluster desired state with monotonic revisions: no lost updates, no regressions, resume across agent restarts and hub replica churn (SLO: control-stream propagation p95 < 2 s end-to-end, [design-platform.md](https://github.com/weftplane/weftplane/blob/main/docs/design-platform.md) §11). |
 | G-F3 | Enforce per-cluster authorization end-to-end: per-cluster authz on both hub and agent, agent SA restricted to `wp-*` namespaces with no secret reads and no cluster-scoped writes. |
 | G-F4 | Guarantee that nothing is applied in a workload cluster without signature verification over the exact digest-set (§7.5), and nothing ships without the Gate pre-flight (design-gate.md §6.6). |
 | G-F5 | Roll out in waves (all-at-once / rolling / canary), gate on per-cluster `Ready`, and abort — automatically on Ready-condition regression, manually via `wftctl fleet abort` — by shipping **new** revisions, never by mutating applied state in place. |
@@ -49,7 +41,7 @@ Non-goals: Fleet does not evaluate policy (Gate, C5 — Fleet only *sequences* o
 | NG-F4 | Telemetry ingestion or cost metering | Lens (C9). Agents emit OTel directly to Lens collectors; the control stream carries only status/health/log frames. |
 | NG-F5 | Cluster identity, bootstrap-token custody, revocation lists | Core (`design-core.md` §4.1 `iam.clusters`, §6.6). Fleet keeps a placement projection (§4.3). |
 | NG-F6 | OCM / Sveltos / Rancher integration | Evaluated and rejected (§12); may be revisited as delivery adapters in a future release. |
-| NG-F7 | AgentWorkflow / cross-cluster orchestration of workflows | Out of scope for v1.0.0 (design-platform.md non-goals). |
+| NG-F7 | AgentWorkflow / cross-cluster orchestration of workflows | Out of scope for v1.0.0 ([design-platform.md](https://github.com/weftplane/weftplane/blob/main/docs/design-platform.md) non-goals). |
 
 ## 3. Architecture
 
@@ -86,7 +78,7 @@ Non-goals: Fleet does not evaluate policy (Gate, C5 — Fleet only *sequences* o
 | Fleet internal API | ConnectRPC service for Core: delivery pull, status ingest, cluster-registry sync (§5.9); outbound client to Core for the Gate pre-flight (§5.9) | C7-companion |
 | Weft Agent | Bootstrap/join, verify + SSA-apply per-cluster CR sets, ack/status fan-in, log proxy, cert renewal, local state + resume | §3.4, §5 |
 
-**Topology placement** (`design-platform.md` §7): Fleet's controller runs in the management cluster (T2/T3). T1 deployments do not use Fleet: placement is the local Operator's (`design-operator.md` §4.11 `Placed`, standalone/T1 row) and an `AgentFleet` created in T1 is rejected by CEL with `fleetRequiresT2` (Fleet not installed ⇒ the CR is inert-but-present, `design-operator.md` §4.8 pattern). The Weft Agent runs only in workload clusters.
+**Topology placement** ([design-platform.md](https://github.com/weftplane/weftplane/blob/main/docs/design-platform.md) §7): Fleet's controller runs in the management cluster (T2/T3). T1 deployments do not use Fleet: placement is the local Operator's (`design-operator.md` §4.11 `Placed`, standalone/T1 row) and an `AgentFleet` created in T1 is rejected by CEL with `fleetRequiresT2` (Fleet not installed ⇒ the CR is inert-but-present, `design-operator.md` §4.8 pattern). The Weft Agent runs only in workload clusters.
 
 ### 3.2 Placement engine
 
@@ -115,7 +107,7 @@ The rollout controller turns a new AgentFleet generation (or a change to the sou
 A single-replica Deployment (`weftplane-agent`) per workload cluster, chart-installed into the agent's own namespace. Responsibilities and hard constraints:
 
 1. **Bootstrap/join.** On first start the agent loads the one-time bootstrap token from the Secret written by `wftctl cluster register` (`design-core.md` §6.6) — Secret name **`weftplane-bootstrap`** (key `token`), `--secret-name` override (design-cli.md §6.6); the agent chart reads that default name — **verifies the Core endpoint certificate chain against the platform CA pinned in its chart before presenting the token**, sends `RegisterRequest` with a client-generated nonce, and receives its client certificate (`agent/{cluster-id}`, signed by the platform intermediate — `design-core.md` §7.3). The token is single-use, burned server-side on cert issuance, stored hashed in `iam.agent_bootstrap_tokens`; re-bootstrap requires `:rotate-token`.
-2. **Egress-only (G-F6).** The agent pod has **zero** containerPorts and no Service. Inbound exists only from the kubelet (exec probes — not network). All traffic is outbound TLS: hub (9443), kube-apiserver (443), DNS. `design-platform.md` §4's trust-boundary rule is thereby mechanically enforced, not just stated (NetworkPolicy in §7.6).
+2. **Egress-only (G-F6).** The agent pod has **zero** containerPorts and no Service. Inbound exists only from the kubelet (exec probes — not network). All traffic is outbound TLS: hub (9443), kube-apiserver (443), DNS. [design-platform.md](https://github.com/weftplane/weftplane/blob/main/docs/design-platform.md) §4's trust-boundary rule is thereby mechanically enforced, not just stated (NetworkPolicy in §7.6).
 3. **Verify → apply.** Every desired-state message is verified (signature over the digest-set, revision monotonicity, target-cluster match) **before** any apply (§7.5, §5.1). Apply is server-side apply with field manager `weftplane-agent`, pruning objects the agent previously applied that the new revision removes; the agent stamps/maintains `agents.weftplane.io/fleet-revision` on the applied `AgentRelease` and **never strips it** (writer/reader contract with the workload Operator's `FleetRevisionStripped` rule — §5.6, `design-operator.md` §5.6).
 4. **Local state + resume.** The agent persists (ConfigMap in its own namespace, ≤ 256 KiB): last applied revision, last acked revision, the applied-object set (GVK+name+digest), and its cert key reference. On restart it reports its watermark and the hub replays unacked revisions (§5.6); on a revision **gap** (log GC per `design-core.md` §4.3) the hub triggers a full resync from Fleet's current payload.
 5. **Log proxy.** Streams pod logs **only** for pods in the `wp-*` namespaces it manages, on request frames from the hub (Core has already evaluated platform RBAC and audited the request — `design-core.md` §6.5). Log frames never cross namespace boundaries; a request for any other namespace is denied locally and reported.
@@ -137,14 +129,14 @@ State is recoverable from local persistence (§3.4.4) after a pod restart; `dorm
 
 ### 3.5 Delivery modes
 
-Per design-platform.md, Fleet materializes per-cluster state via two modes. **v1.0.0 ships mode (a) only**; mode (b) is specified here and scheduled with its residual risk (§11).
+Per [design-platform.md](https://github.com/weftplane/weftplane/blob/main/docs/design-platform.md), Fleet materializes per-cluster state via two modes. **v1.0.0 ships mode (a) only**; mode (b) is specified here and scheduled with its residual risk (§11).
 
 | Mode | Path | Verification | Status |
 |---|---|---|---|
 | **(a) Control stream (default)** | Fleet → Core hub (delivery pull, §5.9) → `events.agent_desired_state` → C7 stream → agent verifies + SSA-applies | Agent verifies cosign signature + digest-set before apply (§7.5) | Real-time ack/status fan-in |
 | **(b) GitOps (enterprise option)** | Fleet commits the rendered per-cluster CR set + detached cosign signature to a user-specified repo/branch; the cluster's GitOps engine applies them | Verification before apply requires a verifier in-cluster: either the optional per-cluster Gate (defense-in-depth, §7.5) or the agent's **verify-and-report loop** (agent list/watches `wp-*` CRs, checks the `fleet-revision` annotation against the repo's signed digest-set, reports `FleetVerified`/`FleetVerificationFailed` on the stream). Detection-only; the blocking residual is open (§11) | Wave progress is Git-commit + agent-report based; delivery SLOs do not apply |
 
-In both modes the source of truth is the CR set in the management cluster (design-platform.md: CRs are the desired-state truth); the rendered payload is a deterministic projection re-derivable on demand.
+In both modes the source of truth is the CR set in the management cluster ([design-platform.md](https://github.com/weftplane/weftplane/blob/main/docs/design-platform.md): CRs are the desired-state truth); the rendered payload is a deterministic projection re-derivable on demand.
 
 ## 4. Data model
 
@@ -194,7 +186,7 @@ status:
 
 ### 4.2 Fleet state (CRD-only discipline)
 
-Fleet adds **no database schema in v1.0.0** (no `fleet` schema in Postgres; the design-platform.md §5.2 store table is untouched). Durable state lives in:
+Fleet adds **no database schema in v1.0.0** (no `fleet` schema in Postgres; the [design-platform.md](https://github.com/weftplane/weftplane/blob/main/docs/design-platform.md) §5.2 store table is untouched). Durable state lives in:
 
 1. `AgentFleet` CRD status — placement result, per-cluster revisions, wave cursor, conditions (§4.1).
 2. Source CRs (`AgentRelease` et al.) — digests and values; Fleet re-reads them via informer caches. Fleet needs **no Registry access**: artifact digests are already pinned write-time (`design-operator.md` §5.4), so rendering is CR-only.
@@ -207,7 +199,7 @@ The rendered per-cluster payload is a **deterministic projection**: it is re-der
 **The cluster-registry split** (§12) resolves the cluster-metadata and placement-labels ownership question raised in `design-core.md`:
 
 - **Core owns the record**: `/v1/clusters` (`design-core.md` §5.2) — identity, credentials, connection state, `labels`, revocation (`iam.clusters`). Nothing in this document may move that.
-- **Fleet owns placement**, and placement resolves against a **Fleet-owned projection**, not against Core's tables (components never read one another's schemas) and not via Fleet→Core calls (design-core.md: Fleet never calls Core). The projection is populated **by Core, through Fleet's internal API** (the allowed hub→spoke direction, `design-platform.md` §6.3): on cluster register/label-change/retire/revoke, Core calls Fleet's `ClusterRegistry.Update` (§5.9).
+- **Fleet owns placement**, and placement resolves against a **Fleet-owned projection**, not against Core's tables (components never read one another's schemas) and not via Fleet→Core calls (design-core.md: Fleet never calls Core). The projection is populated **by Core, through Fleet's internal API** (the allowed hub→spoke direction, [design-platform.md](https://github.com/weftplane/weftplane/blob/main/docs/design-platform.md) §6.3): on cluster register/label-change/retire/revoke, Core calls Fleet's `ClusterRegistry.Update` (§5.9).
 - `iam.clusters.labels` remains the single source; Fleet's registry is a disposable cache that can be rebuilt by a full Core→Fleet resync (one call, explicit). A Fleet restart re-requests the resync before accepting any placement.
 
 Consequences: `wftctl cluster register` gains a labels payload forwarded by Core; a cluster deleted/revoked in Core disappears from placement within one call (and in-flight rollouts targeting it pause — §6 F-fleet-6).
@@ -248,7 +240,7 @@ Binding rules (C7):
 
 ### 5.3 Message envelope
 
-Every control-stream frame carries the platform CloudEvents 1.0 envelope (design-platform.md) with the versioning convention of `design-core.md` §5.6:
+Every control-stream frame carries the platform CloudEvents 1.0 envelope ([design-platform.md](https://github.com/weftplane/weftplane/blob/main/docs/design-platform.md)) with the versioning convention of `design-core.md` §5.6:
 
 - `type`: `io.weftplane.fleet.*` / `io.weftplane.agent.*` (catalog §5.4); `io.weftplane.cluster.revoked` is Core's (§6.6) and is relayed on the stream.
 - **`wefteventversion`** — CloudEvents extension attribute, integer, **major-only**: additive within a major; breaking ⇒ major bump. Mirrored in `dataschema` = `https://weftplane.io/schemas/events/{type}/{version}.json`. v1 ships only version 1.
@@ -468,7 +460,7 @@ Cluster delete/retire in Core ⇒ `revoked_at` set, tokens+cert revoked atomical
 
 ### 7.1 Trust model and threat model
 
-Inherits `design-platform.md` §4: workload-cluster admins are trusted *for their own cluster only* (and receive desired state only for their cluster); the network is untrusted; Fleet and Core are mutually authenticated management-plane services. Deny-by-default at every enforcement point (design-platform.md §8). STRIDE, Fleet-attributable vectors:
+Inherits [design-platform.md](https://github.com/weftplane/weftplane/blob/main/docs/design-platform.md) §4: workload-cluster admins are trusted *for their own cluster only* (and receive desired state only for their cluster); the network is untrusted; Fleet and Core are mutually authenticated management-plane services. Deny-by-default at every enforcement point ([design-platform.md](https://github.com/weftplane/weftplane/blob/main/docs/design-platform.md) §8). STRIDE, Fleet-attributable vectors:
 
 | Threat | Vector | Mitigation |
 |---|---|---|
@@ -594,7 +586,7 @@ spec:
 | **Chaos** | Disconnect/reconnect storms (kill hub replica mid-push, mid-apply), ring rebalance under load, revoked-mid-stream drill (cut ≤ 60 s, dormant agent), quota exhaustion (backpressure holds, nothing lost). |
 | **Rollout** | Wave gating, canary regression auto-abort, manual abort with/without rollback, joining cluster mid-rollout, controller-restart wave resumption; pre-flight deny blocks shipping with `PreflightDenied(decisionId)` evidence. |
 | **RBAC/Netpol** | kubectl-who-can style assertion of §7.2/§7.3 tables (incl. `secrets: none`); NetworkPolicy e2e (agent cannot reach anything but DNS/apiserver/hub; nothing dials Fleet but Core). |
-| **Performance** | design-platform.md §11 SLO: desired-state propagation p95 < 2 s end-to-end on a 12-agent T0-scaled harness; wave-step completion; log-proxy throughput. |
+| **Performance** | [design-platform.md](https://github.com/weftplane/weftplane/blob/main/docs/design-platform.md) §11 SLO: desired-state propagation p95 < 2 s end-to-end on a 12-agent T0-scaled harness; wave-step completion; log-proxy throughput. |
 
 ## 9. Deployment and operations
 
@@ -646,12 +638,12 @@ Fleet controller metrics (specified surface — none of the metrics below is emi
 
 Agent (pushed via heartbeat, exposed by Core as `core_agent_*`): `core_agent_connected`, `core_agent_apply_duration_seconds`, `core_agent_apply_failures_total{reason}` (incl. `rejected:signature`, `rejected:stale_revision`), `core_agent_reconnects_total`, `core_agent_cert_expires_in_seconds`, `core_agent_log_denied_total`, and the enforcement-probe gauge `core_agent_policy_enforced{cluster}` (per-cluster counterpart of `design-core.md` §7.9's `core_policy_admission_present`).
 
-Probes: agent uses exec probes only (§3.4.6); Fleet uses standard HTTP `/healthz` `/readyz`. **SLOs (design-platform.md §11):** control-stream desired-state propagation p95 < 2 s end-to-end (CR/AgentFleet write → applied+acked in the workload cluster); abort propagation < 5 s from decision to last GOAWAY/revision.
+Probes: agent uses exec probes only (§3.4.6); Fleet uses standard HTTP `/healthz` `/readyz`. **SLOs ([design-platform.md](https://github.com/weftplane/weftplane/blob/main/docs/design-platform.md) §11):** control-stream desired-state propagation p95 < 2 s end-to-end (CR/AgentFleet write → applied+acked in the workload cluster); abort propagation < 5 s from decision to last GOAWAY/revision.
 
 ### 9.4 Upgrade, downgrade, agent lifecycle
 
 - **Fleet upgrades:** normal Helm upgrade; CRD-state-only (§4.2) means no data migration; downgrades allowed within the v1alpha1 compatibility rules.
-- **Agent upgrades (Weft Agent lifecycle is Fleet's per design-platform.md):** the agent chart is upgraded in the workload cluster by the cluster admin (Helm/GitOps) — the agent does **not** self-upgrade (§11). Fleet enforces the *compatibility floor*: agents report `agentVersion` at connect; an agent older than the published floor receives a GOAWAY with reason `upgrade-required` and a clear error (its last verified state keeps running). Version drift per cluster is surfaced via `io.weftplane.agent.status` and the compatibility matrix.
+- **Agent upgrades (Weft Agent lifecycle is Fleet's per [design-platform.md](https://github.com/weftplane/weftplane/blob/main/docs/design-platform.md)):** the agent chart is upgraded in the workload cluster by the cluster admin (Helm/GitOps) — the agent does **not** self-upgrade (§11). Fleet enforces the *compatibility floor*: agents report `agentVersion` at connect; an agent older than the published floor receives a GOAWAY with reason `upgrade-required` and a clear error (its last verified state keeps running). Version drift per cluster is surfaced via `io.weftplane.agent.status` and the compatibility matrix.
 - **Offboarding:** cluster delete/retire (Core) ⇒ revocation (§5.10) + Fleet removes the placement entry and flags in-flight rollouts (F-fleet-6); agent chart uninstall is the cluster admin's final step.
 - **Air-gap:** agent chart + CRD schemas + pinned keys ship in the mirror; no Fulcio/Rekor network calls (key-pair cosign, §7.5); the hub endpoint is the in-cluster/intranet Core.
 
@@ -688,7 +680,7 @@ Probes: agent uses exec probes only (§3.4.6); Fleet uses standard HTTP `/health
 | **Pre-flight sequencing:** Fleet requests the Gate pre-flight through Core (hub path, `eval_point=fleet-preflight`, advisory-graded but *sequencing*); a deny — or an unavailable pre-flight — ships nothing | Management-first enforcement (`design-gate.md` §6.6.1); fail-closed on unavailability (no advisory escape on the fleet path) | Fleet→Gate direct (rejected: hub-and-spoke); pre-check advisory-allow-ship (rejected: contradicts management-first intent) |
 | **Signing:** cosign key-pair over the canonical digest-set (+ revision + cluster); private key volume-mounted in Fleet; public key pinned in the agent chart; dual-key 30-day rotation overlap | Signature verification before apply; air-gap support with zero Fulcio/Rekor dependency; digest-set identity from `design-operator.md` §5.5 | Keyless/Fulcio (rejected: network dependency); sign each CR individually (rejected: no set-level binding) |
 | **Envelope:** CloudEvents 1.0 structured JSON + `wefteventversion` on every C7 frame, over a ConnectRPC bidirectional stream | Platform envelope/transport uniformity; versionable without type churn; ConnectRPC is the platform transport standard | Raw protobuf without envelope (rejected: loses versioning/event tooling); WebSocket (rejected: platform standard is ConnectRPC) |
-| **Zero-inbound agent:** no containerPorts, no Service; exec probes; self-metrics pushed on the stream | Mechanizes the trust-boundary rule (design-platform.md §4) instead of stating it; smallest possible workload-cluster footprint | Localhost metrics port (rejected: still an inbound listener, contradicts G-F6) |
+| **Zero-inbound agent:** no containerPorts, no Service; exec probes; self-metrics pushed on the stream | Mechanizes the trust-boundary rule ([design-platform.md](https://github.com/weftplane/weftplane/blob/main/docs/design-platform.md) §4) instead of stating it; smallest possible workload-cluster footprint | Localhost metrics port (rejected: still an inbound listener, contradicts G-F6) |
 | **Abort semantics:** manual (annotation-driven) + automatic (Ready-regression); both produce **new** revisions; auto-abort default-on with sustained-Ready hysteresis | The platform rollback rule (new revision, never in-place) + the abort requirement; CRD-only state (§4.2) derivable after crashes | In-place revert (rejected); opt-in auto-abort (rejected: regression-abort is the expected behavior) |
 | **Agent credentials on C7:** 30-day certs renewed over the stream with 24 h dual-cert overlap; bootstrap token single-use/burned; revocation cut ≤ 60 s | Credential-lifecycle requirement verbatim; overlap prevents bricking on a lost renewal frame | Shorter cert TTL (rejected: renewal churn for no gain); agent-pushed CSRs only (rejected: hub-side issuance is simpler) |
 | **No OCM/Sveltos/Rancher in v1.0.0:** C7 + agent is the delivery mechanism; external fleet managers may integrate later as delivery adapters | OCM/Sveltos add their own controllers and trust assumptions; C7 is small enough to own end-to-end; keeps the egress-only guarantee enforceable in one place | OCM placement driver (deferred); Sveltos (same) |

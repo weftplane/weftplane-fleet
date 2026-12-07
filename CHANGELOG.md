@@ -1,7 +1,25 @@
-# weftplane-fleet — v1.0.0 (2026-11-27)
+# weftplane-fleet — Changelog
 
 Multi-cluster fleet control: AgentFleet placement, wave rollouts, and the
 weft agent.
+
+## v1.0.1 (2026-12-05)
+
+Re-cut from the consolidated post-GA main; republishes the fleet and
+agent images and charts from current source.
+
+- The agent chart pre-creates its RoleBindings with chart-derived names
+  and skips the second same-named binding that would collide over an
+  immutable roleRef (apply-time SSA rejection).
+- The agent deployment sets `fsGroup: 65532` so the kubelet-created
+  credentials volume is group-writable for the nonroot agent user.
+
+Install: `helm pull oci://ghcr.io/weftplane/weftplane-fleet --version
+1.0.1` (image tag `v1.0.1`). The agent installs from its own chart:
+`helm pull oci://ghcr.io/weftplane/weftplane-agent --version 1.0.1`
+(image tag `v1.0.1`).
+
+## v1.0.0 (2026-11-27)
 
 ## Added
 

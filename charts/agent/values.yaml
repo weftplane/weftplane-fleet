@@ -17,7 +17,12 @@ hub:
       key: ca.crt
 
 cluster:
-  name: ""           # "" ⇒ read from the bootstrap Secret
+  # REQUIRED — must equal the cluster name the bootstrap token was minted
+  # for (POST /v1/clusters). There is no fallback read from the bootstrap
+  # Secret: the agent sends this value verbatim at Register, and Core
+  # refuses any mismatch (cluster_mismatch) — an agent with the wrong or
+  # empty name crash-loops at registration.
+  name: ""
   bootstrapSecretRef:
     name: weftplane-bootstrap
     key: token
