@@ -1,6 +1,10 @@
-# Agent chart values (design-fleet §9.1). hub.endpoint and the pinned-egress
-# CIDRs are REQUIRED — template-time `required` guards make install fail
-# without them.
+# Agent chart values (design-fleet §9.1).
+#
+# `cluster.name` is REQUIRED at render time. Every other value either has a
+# safe default or is derived from the live cluster with Helm `lookup` when
+# `networkPolicy.autoDetect` is on. `helm template` / client dry-run has no
+# cluster, so lookup is empty there: the render fails with the exact list of
+# values to set. Explicit values ALWAYS win over auto-detection.
 
 replicaCount: 1
 
@@ -10,32 +14,43 @@ image:
   pullPolicy: IfNotPresent
 
 hub:
-  endpoint: ""       # REQUIRED host:9443 — TLS-passthrough ingress to Core
+  # Namespace Core runs in. Feeds the in-cluster endpoint default and the
+  # Core-pod lookup used for hub-CIDR auto-detection.
+  namespace: weftplane-system
+  # Empty ⇒ weftplane-core.<hub.namespace>.svc:9443. That Service DNS only
+  # resolves when the agent runs in the same cluster as Core (single-cluster
+  # / T2 dev). A remote hub MUST set this explicitly (e.g. the TLS-passthrough
+  # ingress host:9443).
+  endpoint: ""
   ca:
+    # Pinned platform CA. Exactly one source is mounted: secretRef wins when
+    # its name is set, otherwise configMapRef.
     configMapRef:
       name: weftplane-platform-ca
+      key: ca.crt
+    secretRef:
+      name: ""       # set to mount a Secret at the CA path instead
       key: ca.crt
 
 cluster:
   # REQUIRED — must equal the cluster name the bootstrap token was minted
-  # for (POST /v1/clusters). There is no fallback read from the bootstrap
-  # Secret: the agent sends this value verbatim at Register, and Core
-  # refuses any mismatch (cluster_mismatch) — an agent with the wrong or
-  # empty name crash-loops at registration.
+  # for (POST /v1/clusters). Core refuses any mismatch (cluster_mismatch),
+  # so an empty name would crash-loop at registration; the chart fails the
+  # render instead.
   name: ""
   bootstrapSecretRef:
     name: weftplane-bootstrap
     key: token
 
 # Persisted agent credential (issued client cert/key + refreshed CA).
-# REQUIRES a default StorageClass (or credentials.storageClass) with a
-# dynamic provisioner — Kind's default (standard-rwo/local-path) covers T2.
-# The burned one-time bootstrap token makes re-issuance on a new node
-# impossible, so the credential MUST survive pod reschedules; emptyDir is
-# not an option. PV reclaim policy follows the StorageClass (Retain keeps
-# the credential after uninstall; Delete reclaims it).
+# Empty storageClass ⇒ the default StorageClass is auto-detected (or is
+# REQUIRED explicitly when lookup cannot resolve one). It MUST have a
+# dynamic provisioner: the burned one-time bootstrap token makes re-issuance
+# on a new node impossible, so the credential MUST survive pod reschedules
+# (emptyDir is not an option). PV reclaim policy follows the StorageClass
+# (Retain keeps the credential after uninstall; Delete reclaims it).
 credentials:
-  storageClass: ""   # "" ⇒ cluster default StorageClass
+  storageClass: ""
   accessModes: [ReadWriteOnce]
   size: 1Mi
 
@@ -57,21 +72,35 @@ signerKeys:
   keys: [cosign.pub, cosign.next.pub]
 
 networkPolicy:
-  # Egress pinned by default (§7.6 / S-fleet-2.1). The two CIDR rules are
-  # REQUIRED unless allowAnyEgress is true.
+  # Derive missing values from the live cluster with Helm `lookup`:
+  #   apiserver CIDRs ← control-plane node InternalIPs (/32 per node; /128 IPv6)
+  #   hub CIDRs       ← podCIDR of node(s) running weftplane-core pods
+  #   storageClass    ← default StorageClass
+  # The hub-CIDR derivation is only meaningful when Core runs in the SAME
+  # cluster as the agent; a remote hub must set hubCidr(s) explicitly.
+  # Explicit values below ALWAYS win.
+  autoDetect: true
+  # Egress pinned by default (§7.6 / S-fleet-2.1). The CIDR rules are
+  # REQUIRED unless allowAnyEgress is true (and auto-detection cannot supply
+  # them).
   allowAnyEgress: false
-  apiserverCidr: ""  # kube-apiserver Service/ClusterIP CIDR (chart-computed by installer)
-  apiserverPort: 443 # in-cluster Service port; kind-style hosts DNAT to 6443 post-DNAT
-  hubCidr: ""        # CIDR of hub.endpoint
+  apiserverCidr: ""   # legacy single CIDR; apiserverCidrs (list) wins over it
+  apiserverCidrs: []  # explicit list; empty ⇒ auto-detect
+  # 6443 matches the auto-detected node InternalIP (post-DNAT destination).
+  # Set 443 when pinning the in-cluster Service ClusterIP instead.
+  apiserverPort: 6443
+  hubCidr: ""         # legacy single CIDR; hubCidrs (list) wins over it
+  hubCidrs: []        # explicit list; empty ⇒ auto-detect
   hubPort: 9443
 
 managedNamespacePrefix: wp-
 
-# wp-* namespaces the chart pre-creates RoleBindings in (§7.3, S-fleet-2.2 —
-# the agent NEVER writes bindings; the namespace-creation hook covers the rest).
-# MUST list every wp-* namespace that will receive delivered work at install
-# time: the agent cannot create RoleBindings itself (§7.3), so SSA into a
-# namespace missing from this list fails with Forbidden.
+# Explicit wp-* namespaces the chart pre-creates RoleBindings in (§7.3,
+# S-fleet-2.2 — the agent NEVER writes bindings). Entries are merged with
+# namespaces auto-detected by prefix (networkPolicy.autoDetect) and deduped;
+# the release namespace is always excluded (the own-namespace binding covers
+# it). MUST cover every wp-* namespace that will receive delivered work at
+# install time: SSA into a namespace without a binding fails with Forbidden.
 rolebindingNamespaces: []
 
 resources:

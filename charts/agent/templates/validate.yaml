@@ -1,0 +1,7 @@
+{{- /*
+Render-time guard. Emits no manifest: when every value is set or derivable
+this renders to empty (Helm skips it); otherwise it fails the whole render
+with the full list of values to set. Kept in its own file so the message is
+independent of the manifest render order.
+*/ -}}
+{{- include "weftplane-agent.validate" . -}}

@@ -68,9 +68,9 @@ roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: Role
   name: {{ include "weftplane-agent.name" . }}
-{{- range .Values.rolebindingNamespaces }}
-{{- $ns := toString . }}
-{{- if and (ne $ns "") (ne $ns $.Release.Namespace) }}
+{{- $extraNamespaces := include "weftplane-agent.rolebindingNamespaces" . | fromJsonArray }}
+{{- range $extraNamespaces }}
+{{- $ns := . }}
 ---
 # Pre-created per wp-* namespace; the agent cannot create bindings itself
 # (§7.3 — a roleRef cannot be constrained by RBAC, so agent-writable
@@ -93,5 +93,4 @@ roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: ClusterRole
   name: {{ include "weftplane-agent.name" $ }}
-{{- end }}
 {{- end }}

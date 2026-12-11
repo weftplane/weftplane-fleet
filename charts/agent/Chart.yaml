@@ -2,7 +2,6 @@ apiVersion: v2
 name: weftplane-agent
 description: Weft Agent — egress-only control-stream client for one workload cluster
 type: application
-version: 1.0.1
-appVersion: "1.0.1"
+version: 1.0.3
+appVersion: "1.0.3"
 home: https://github.com/weftplane/weftplane-fleet
-license: Apache-2.0
