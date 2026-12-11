@@ -23,7 +23,9 @@ runs in each workload cluster (no inbound ports; see
   otherwise `configMapRef` (default `weftplane-platform-ca` / `ca.crt`).
 - `credentials` — requires a StorageClass with a dynamic provisioner,
   explicit via `credentials.storageClass` or auto-detected as the cluster
-  default. The burned one-time bootstrap token makes re-issuance on a new
+  default on a live install. `credentials.storageClass` MUST be set
+  explicitly for `helm template` / offline rendering (lookup has no cluster
+  there). The burned one-time bootstrap token makes re-issuance on a new
   node impossible, so the credential volume must survive pod reschedules
   (emptyDir is not an option).
 - `signerKeys.secretName` (when set) — the Secret MUST already carry every
@@ -35,10 +37,15 @@ runs in each workload cluster (no inbound ports; see
   `managedNamespacePrefix` and deduped; the release namespace is always
   excluded (the own-namespace binding covers it). The agent never writes
   RoleBindings itself, so an apply into a namespace missing from this list
-  fails with Forbidden.
+  fails with Forbidden. **RBAC scope:** with `autoDetect=true` (default) the
+  agent ClusterRole is bound in *every* namespace matching the prefix — broad
+  by design for a zero-manual install. For least privilege, set
+  `networkPolicy.autoDetect=false` and list exactly the target namespaces.
 - `networkPolicy.apiserverCidr(s)` / `hubCidr(s)` — egress pins; explicit
   values always win, otherwise `networkPolicy.autoDetect` derives them, and
   the render fails (with the values to set) if neither is available.
+  Empty-string list entries are ignored. `0.0.0.0/0` / `::/0` is refused
+  unless `networkPolicy.allowAnyEgress: true` (the explicit opt-in).
 
 ## Auto-detection (`networkPolicy.autoDetect`, default `true`)
 
@@ -48,7 +55,7 @@ live cluster:
 | Value | Derivation |
 |---|---|
 | `networkPolicy.apiserverCidrs` | InternalIP of every control-plane node (label `node-role.kubernetes.io/control-plane`, legacy `.../master`), as `/32` (or `/128` for IPv6), one egress rule per node. |
-| `networkPolicy.hubCidrs` | `podCIDR` of the node(s) running Core pods (`app.kubernetes.io/name=weftplane-core`) in `hub.namespace`; all node `podCIDR`s when no Core pod is found. |
+| `networkPolicy.hubCidrs` | `podCIDR` of the node(s) running Core pods (`app.kubernetes.io/name=weftplane-core`) in `hub.namespace`. If no Core pod is found: all node `podCIDR`s **only when `hub.endpoint` is empty** (same-cluster default); with an explicit `hub.endpoint` (remote hub) the list stays empty and the render fails asking for `hubCidr(s)`. |
 | `credentials.storageClass` | the default StorageClass (stable annotation, then the legacy beta one). |
 | `rolebindingNamespaces` | namespaces matching `managedNamespacePrefix`, excluding the release namespace. |
 
@@ -56,18 +63,22 @@ Explicit values always win; auto-detection is a convenience, never an
 override. Two caveats:
 
 - Hub-CIDR derivation assumes Core runs in the **same cluster** as the
-  agent. For a remote hub (the normal production topology) set `hubCidr`
-  explicitly — otherwise the rule pins the local pod CIDR and egress to the
-  hub is dropped.
+  agent. With an explicit `hub.endpoint` (remote hub, the normal production
+  topology) and no Core pod found, auto-detection deliberately yields an
+  empty list and the render fails asking for `hubCidr(s)` — it never
+  silently pins the local pod CIDR.
 - `lookup` returns no data under `helm template` or client-side dry-run.
   If explicit values are also empty there, the render fails with a
-  checklist of exactly which values to set. Use `helm template` with an
-  explicit values file (or `helm install` against the cluster) for
-  validation.
+  checklist of exactly which values to set — including
+  `credentials.storageClass`, which is required explicitly in that mode.
+  Use `helm template` with an explicit values file (or `helm install`
+  against the cluster) for validation.
 
-The apiserver port defaults to `6443` (the auto-detected node InternalIP is
-the post-DNAT destination the CNI sees). Set `apiserverPort: 443` when
-pinning the in-cluster Service ClusterIP instead.
+`networkPolicy.apiserverPort` is conditional when unset: `443` when explicit
+`apiserverCidr(s)` are pinned (preserves the 1.0.1 in-cluster Service
+ClusterIP behavior), `6443` when the CIDRs were auto-derived from node
+InternalIPs (the post-DNAT destination the CNI sees). Set it explicitly to
+override either way (e.g. `6443` for manually pinned node CIDRs).
 
 ## Bootstrap token and credential persistence
 

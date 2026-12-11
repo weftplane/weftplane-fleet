@@ -43,12 +43,13 @@ cluster:
     key: token
 
 # Persisted agent credential (issued client cert/key + refreshed CA).
-# Empty storageClass ⇒ the default StorageClass is auto-detected (or is
-# REQUIRED explicitly when lookup cannot resolve one). It MUST have a
-# dynamic provisioner: the burned one-time bootstrap token makes re-issuance
-# on a new node impossible, so the credential MUST survive pod reschedules
-# (emptyDir is not an option). PV reclaim policy follows the StorageClass
-# (Retain keeps the credential after uninstall; Delete reclaims it).
+# Empty storageClass ⇒ the default StorageClass is auto-detected on a live
+# install. It is REQUIRED explicitly for `helm template` / offline rendering,
+# where lookup has no cluster to read. It MUST have a dynamic provisioner:
+# the burned one-time bootstrap token makes re-issuance on a new node
+# impossible, so the credential MUST survive pod reschedules (emptyDir is not
+# an option). PV reclaim policy follows the StorageClass (Retain keeps the
+# credential after uninstall; Delete reclaims it).
 credentials:
   storageClass: ""
   accessModes: [ReadWriteOnce]
@@ -76,9 +77,12 @@ networkPolicy:
   #   apiserver CIDRs ← control-plane node InternalIPs (/32 per node; /128 IPv6)
   #   hub CIDRs       ← podCIDR of node(s) running weftplane-core pods
   #   storageClass    ← default StorageClass
-  # The hub-CIDR derivation is only meaningful when Core runs in the SAME
-  # cluster as the agent; a remote hub must set hubCidr(s) explicitly.
-  # Explicit values below ALWAYS win.
+  # Hub-CIDR derivation is only meaningful when Core runs in the SAME
+  # cluster as the agent: with an explicit hub.endpoint (remote hub) and no
+  # Core pod found, the helper returns empty and the render fails asking for
+  # hubCidr(s) instead of silently pinning the local pod CIDR.
+  # Explicit values below ALWAYS win. Empty-string entries in the explicit
+  # lists are ignored; 0.0.0.0/0 or ::/0 is refused unless allowAnyEgress.
   autoDetect: true
   # Egress pinned by default (§7.6 / S-fleet-2.1). The CIDR rules are
   # REQUIRED unless allowAnyEgress is true (and auto-detection cannot supply
@@ -86,9 +90,11 @@ networkPolicy:
   allowAnyEgress: false
   apiserverCidr: ""   # legacy single CIDR; apiserverCidrs (list) wins over it
   apiserverCidrs: []  # explicit list; empty ⇒ auto-detect
-  # 6443 matches the auto-detected node InternalIP (post-DNAT destination).
-  # Set 443 when pinning the in-cluster Service ClusterIP instead.
-  apiserverPort: 6443
+  # 0 ⇒ conditional default: 443 when explicit apiserverCidr(s) are pinned
+  # (preserves the 1.0.1 in-cluster Service ClusterIP behavior) and 6443
+  # when the CIDRs were auto-derived from node InternalIPs (the post-DNAT
+  # destination the CNI sees). Set explicitly to override either way.
+  apiserverPort: 0
   hubCidr: ""         # legacy single CIDR; hubCidrs (list) wins over it
   hubCidrs: []        # explicit list; empty ⇒ auto-detect
   hubPort: 9443
@@ -101,6 +107,11 @@ managedNamespacePrefix: wp-
 # the release namespace is always excluded (the own-namespace binding covers
 # it). MUST cover every wp-* namespace that will receive delivered work at
 # install time: SSA into a namespace without a binding fails with Forbidden.
+#
+# RBAC SCOPE: with autoDetect=true (default) the chart binds the agent
+# ClusterRole in EVERY namespace matching managedNamespacePrefix — broad by
+# design for a zero-manual install. Least privilege: set
+# networkPolicy.autoDetect=false and list exactly the target namespaces here.
 rolebindingNamespaces: []
 
 resources:

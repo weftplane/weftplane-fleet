@@ -22,15 +22,25 @@ cluster as Core (single-cluster / T2 dev); remote hubs MUST set it.
 {{- end -}}
 {{- end -}}
 
-{{/* Explicit apiserver CIDR(s) as a JSON list; empty list when unset. */}}
+{{/*
+Explicit apiserver CIDR(s) as a JSON list; empty entries are dropped and an
+empty list means "not set" (auto-detect may take over). apiserverCidrs wins
+over the legacy singular apiserverCidr.
+*/}}
 {{- define "weftplane-agent.explicitApiserverCidrs" -}}
-{{- if .Values.networkPolicy.apiserverCidrs -}}
-{{- toJson .Values.networkPolicy.apiserverCidrs -}}
-{{- else if .Values.networkPolicy.apiserverCidr -}}
-{{- toJson (list .Values.networkPolicy.apiserverCidr) -}}
-{{- else -}}
-[]
+{{- $out := list -}}
+{{- range (.Values.networkPolicy.apiserverCidrs | default list) -}}
+{{- $cidr := trim (toString .) -}}
+{{- if $cidr -}}
+{{- $out = append $out $cidr -}}
 {{- end -}}
+{{- end -}}
+{{- if not $out -}}
+{{- with .Values.networkPolicy.apiserverCidr -}}
+{{- $out = list (trim (toString .)) -}}
+{{- end -}}
+{{- end -}}
+{{- toJson $out -}}
 {{- end -}}
 
 {{/*
@@ -66,24 +76,52 @@ and the validate helper fails the render with the values to set.
 {{- end -}}
 {{- end -}}
 
-{{/* Explicit hub CIDR(s) as a JSON list; empty list when unset. */}}
-{{- define "weftplane-agent.explicitHubCidrs" -}}
-{{- if .Values.networkPolicy.hubCidrs -}}
-{{- toJson .Values.networkPolicy.hubCidrs -}}
-{{- else if .Values.networkPolicy.hubCidr -}}
-{{- toJson (list .Values.networkPolicy.hubCidr) -}}
+{{/*
+Apiserver egress port. An explicit networkPolicy.apiserverPort always wins.
+When unset, preserve the 1.0.1 behavior for explicit CIDRs (443 — the
+in-cluster Service ClusterIP), and use 6443 for auto-derived CIDRs (node
+InternalIP is the post-DNAT destination the CNI sees).
+*/}}
+{{- define "weftplane-agent.apiserverPort" -}}
+{{- if .Values.networkPolicy.apiserverPort -}}
+{{- .Values.networkPolicy.apiserverPort -}}
+{{- else if (include "weftplane-agent.explicitApiserverCidrs" . | fromJsonArray) -}}
+{{- 443 -}}
 {{- else -}}
-[]
+{{- 6443 -}}
 {{- end -}}
 {{- end -}}
 
 {{/*
+Explicit hub CIDR(s) as a JSON list; empty entries are dropped and an empty
+list means "not set" (auto-detect may take over). hubCidrs wins over the
+legacy singular hubCidr.
+*/}}
+{{- define "weftplane-agent.explicitHubCidrs" -}}
+{{- $out := list -}}
+{{- range (.Values.networkPolicy.hubCidrs | default list) -}}
+{{- $cidr := trim (toString .) -}}
+{{- if $cidr -}}
+{{- $out = append $out $cidr -}}
+{{- end -}}
+{{- end -}}
+{{- if not $out -}}
+{{- with .Values.networkPolicy.hubCidr -}}
+{{- $out = list (trim (toString .)) -}}
+{{- end -}}
+{{- end -}}
+{{- toJson $out -}}
+{{- end -}}
+
+{{/*
 Hub egress CIDRs as a JSON list.
-Explicit hubCidrs/hubCidr ALWAYS win. Otherwise, when autoDetect is on,
-use the podCIDR of the node(s) running Core pods (label
-app.kubernetes.io/name=weftplane-core) in hub.namespace; if no Core pod is
-found, all node podCIDRs. Same-cluster topology only — a remote hub lives
-in a different cluster, so set hubCidr explicitly there.
+Explicit hubCidrs/hubCidr ALWAYS win. Otherwise, when autoDetect is on:
+  - Core pods found in hub.namespace ⇒ the podCIDR of their node(s);
+  - no Core pod and hub.endpoint EMPTY (same-cluster default) ⇒ all node
+    podCIDRs;
+  - no Core pod and hub.endpoint EXPLICIT (remote hub) ⇒ empty list, so
+    validate fails and asks for hubCidr/hubCidrs. Falling back to local
+    podCIDRs here would silently pin egress to the wrong network.
 */}}
 {{- define "weftplane-agent.hubCidrs" -}}
 {{- $explicit := include "weftplane-agent.explicitHubCidrs" . | fromJsonArray -}}
@@ -103,6 +141,7 @@ in a different cluster, so set hubCidr explicitly there.
 {{- end -}}
 {{- $nodeNames = uniq $nodeNames -}}
 {{- $cidrs := list -}}
+{{- if or $nodeNames (not .Values.hub.endpoint) -}}
 {{- with (lookup "v1" "Node" "" "") -}}
 {{- range (.items | default list) -}}
 {{- $use := true -}}
@@ -118,6 +157,7 @@ in a different cluster, so set hubCidr explicitly there.
 {{- end -}}
 {{- range $podCidrs -}}
 {{- $cidrs = append $cidrs . -}}
+{{- end -}}
 {{- end -}}
 {{- end -}}
 {{- end -}}
@@ -202,17 +242,24 @@ explicit values are required in that mode.
 {{- end -}}
 {{- if not .Values.networkPolicy.allowAnyEgress -}}
 {{- $apiserver := include "weftplane-agent.apiserverCidrs" . | fromJsonArray -}}
+{{- $hub := include "weftplane-agent.hubCidrs" . | fromJsonArray -}}
+{{- $all := concat $apiserver $hub -}}
+{{- if has "0.0.0.0/0" $all -}}
+{{- fail "weftplane-agent: 0.0.0.0/0 is a catch-all apiserver/hub CIDR. Set networkPolicy.allowAnyEgress=true to opt into unrestricted egress, or pin narrower CIDRs." -}}
+{{- end -}}
+{{- if has "::/0" $all -}}
+{{- fail "weftplane-agent: ::/0 is a catch-all apiserver/hub CIDR. Set networkPolicy.allowAnyEgress=true to opt into unrestricted egress, or pin narrower CIDRs." -}}
+{{- end -}}
 {{- if not $apiserver -}}
 {{- $missing = append $missing "networkPolicy.apiserverCidr or networkPolicy.apiserverCidrs — control-plane node InternalIP(s) as /32 CIDRs (autoDetect could not read Nodes)" -}}
 {{- end -}}
-{{- $hub := include "weftplane-agent.hubCidrs" . | fromJsonArray -}}
 {{- if not $hub -}}
-{{- $missing = append $missing "networkPolicy.hubCidr or networkPolicy.hubCidrs — podCIDR of the node(s) running weftplane-core in hub.namespace (autoDetect could not read Pods/Nodes)" -}}
+{{- $missing = append $missing "networkPolicy.hubCidr or networkPolicy.hubCidrs — podCIDR of the node(s) running weftplane-core in hub.namespace (autoDetect could not read Pods/Nodes, or hub.endpoint is explicit = remote hub)" -}}
 {{- end -}}
 {{- end -}}
 {{- $sc := include "weftplane-agent.storageClass" . -}}
 {{- if not $sc -}}
-{{- $missing = append $missing "credentials.storageClass — a dynamic-provisioner StorageClass for the credential PVC (autoDetect found no default StorageClass)" -}}
+{{- $missing = append $missing "credentials.storageClass — a dynamic-provisioner StorageClass for the credential PVC (required explicitly under helm template/offline rendering; live installs auto-detect the cluster default)" -}}
 {{- end -}}
 {{- if $missing -}}
 {{- fail (printf "weftplane-agent: %d required value(s) are unset and could not be auto-detected. Helm lookup returns no cluster data under `helm template`/client dry-run, and the live cluster exposed no matching objects. Set them explicitly:\n  - %s" (len $missing) (join "\n  - " $missing)) -}}

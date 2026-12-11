@@ -11,8 +11,10 @@
 #              the Core node(s); same-cluster topology only)
 # NOTE (kind): CNI enforcement sees post-DNAT destinations, so where
 # kube-proxy DNATs the apiserver Service IP to a node address:6443,
-# apiserverCidr must be the NODE CIDR and apiserverPort 6443 — which is
-# exactly what autoDetect derives (and the port default).
+# apiserverCidr must be the NODE CIDR and apiserverPort 6443 — exactly what
+# autoDetect derives. apiserverPort is 443 when explicit CIDRs are pinned
+# (the 1.0.1 default, in-cluster Service ClusterIP) and 6443 when the CIDRs
+# were auto-derived, unless networkPolicy.apiserverPort is set.
 {{ $any := .Values.networkPolicy.allowAnyEgress -}}
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -40,7 +42,7 @@ spec:
     - to:
         - ipBlock: { cidr: 0.0.0.0/0 }
       ports:
-        - { protocol: TCP, port: {{ .Values.networkPolicy.apiserverPort }} }
+        - { protocol: TCP, port: {{ include "weftplane-agent.apiserverPort" . }} }
         - { protocol: TCP, port: {{ .Values.networkPolicy.hubPort }} }
     {{- else }}
     # kube-apiserver: one rule per resolved CIDR (auto-detected CIDRs are
@@ -50,7 +52,7 @@ spec:
     - to:
         - ipBlock: { cidr: {{ . }} }
       ports:
-        - { protocol: TCP, port: {{ $.Values.networkPolicy.apiserverPort }} }
+        - { protocol: TCP, port: {{ include "weftplane-agent.apiserverPort" $ }} }
     {{- end }}
     # hub
     {{- $hub := include "weftplane-agent.hubCidrs" . | fromJsonArray }}
