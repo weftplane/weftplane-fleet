@@ -81,12 +81,15 @@ networkPolicy:
   # cluster as the agent: with an explicit hub.endpoint (remote hub) and no
   # Core pod found, the helper returns empty and the render fails asking for
   # hubCidr(s) instead of silently pinning the local pod CIDR.
-  # Explicit values below ALWAYS win. Empty-string entries in the explicit
-  # lists are ignored; 0.0.0.0/0 or ::/0 is refused unless allowAnyEgress.
+  # Explicit CIDR values below win over auto-detection. Empty-string entries
+  # in the explicit lists are ignored; 0.0.0.0/0 or ::/0 is refused unless
+  # allowAnyEgress.
   autoDetect: true
   # Egress pinned by default (§7.6 / S-fleet-2.1). The CIDR rules are
   # REQUIRED unless allowAnyEgress is true (and auto-detection cannot supply
-  # them).
+  # them). allowAnyEgress: true takes PRECEDENCE over explicit CIDRs: the
+  # apiserver/hub rules collapse to 0.0.0.0/0 and explicit values do NOT win
+  # in that mode (the DNS rule stays pinned).
   allowAnyEgress: false
   apiserverCidr: ""   # legacy single CIDR; apiserverCidrs (list) wins over it
   apiserverCidrs: []  # explicit list; empty ⇒ auto-detect

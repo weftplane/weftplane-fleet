@@ -234,8 +234,15 @@ explicit values are required in that mode.
 {{- if not .Values.cluster.name -}}
 {{- $missing = append $missing "cluster.name — the cluster identity the bootstrap token was minted for (POST /v1/clusters)" -}}
 {{- end -}}
-{{- if not .Values.hub.namespace -}}
-{{- $missing = append $missing "hub.namespace — namespace Core runs in (weftplane-system for the umbrella install)" -}}
+{{- /*
+hub.namespace is only needed by the in-cluster endpoint default (hub.endpoint
+empty) and by the Core-pod lookup for auto-detected hub CIDRs. A remote hub
+with an explicit endpoint + explicit hubCidr(s) does not need it.
+*/ -}}
+{{- $hubExplicit := include "weftplane-agent.explicitHubCidrs" . | fromJsonArray -}}
+{{- $hubAuto := and .Values.networkPolicy.autoDetect (not $hubExplicit) (not .Values.networkPolicy.allowAnyEgress) -}}
+{{- if and (not .Values.hub.namespace) (or (not .Values.hub.endpoint) $hubAuto) -}}
+{{- $missing = append $missing "hub.namespace — namespace Core runs in (needed for the in-cluster endpoint default or hub-CIDR auto-detection; weftplane-system for the umbrella install)" -}}
 {{- end -}}
 {{- if and (not .Values.hub.ca.secretRef.name) (not .Values.hub.ca.configMapRef.name) -}}
 {{- $missing = append $missing "hub.ca.secretRef.name or hub.ca.configMapRef.name — the pinned platform CA source" -}}

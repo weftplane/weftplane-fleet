@@ -42,10 +42,11 @@ runs in each workload cluster (no inbound ports; see
   by design for a zero-manual install. For least privilege, set
   `networkPolicy.autoDetect=false` and list exactly the target namespaces.
 - `networkPolicy.apiserverCidr(s)` / `hubCidr(s)` — egress pins; explicit
-  values always win, otherwise `networkPolicy.autoDetect` derives them, and
-  the render fails (with the values to set) if neither is available.
-  Empty-string list entries are ignored. `0.0.0.0/0` / `::/0` is refused
-  unless `networkPolicy.allowAnyEgress: true` (the explicit opt-in).
+  values win over auto-detection, otherwise `networkPolicy.autoDetect`
+  derives them, and the render fails (with the values to set) if neither is
+  available. Empty-string list entries are ignored. `0.0.0.0/0` / `::/0` is
+  refused unless `networkPolicy.allowAnyEgress: true` (the explicit opt-in),
+  and `allowAnyEgress: true` takes precedence over explicit CIDRs (see below).
 
 ## Auto-detection (`networkPolicy.autoDetect`, default `true`)
 
@@ -59,8 +60,8 @@ live cluster:
 | `credentials.storageClass` | the default StorageClass (stable annotation, then the legacy beta one). |
 | `rolebindingNamespaces` | namespaces matching `managedNamespacePrefix`, excluding the release namespace. |
 
-Explicit values always win; auto-detection is a convenience, never an
-override. Two caveats:
+Explicit CIDR values win over auto-detection; auto-detection is a
+convenience, never an override. Two caveats:
 
 - Hub-CIDR derivation assumes Core runs in the **same cluster** as the
   agent. With an explicit `hub.endpoint` (remote hub, the normal production
@@ -73,6 +74,12 @@ override. Two caveats:
   `credentials.storageClass`, which is required explicitly in that mode.
   Use `helm template` with an explicit values file (or `helm install`
   against the cluster) for validation.
+
+**`networkPolicy.allowAnyEgress: true` takes precedence over explicit
+CIDRs.** In that mode the apiserver and hub egress rules collapse to a
+single `0.0.0.0/0` rule (the kube-system DNS rule stays pinned), so explicit
+`apiserverCidr(s)` / `hubCidr(s)` are ignored rather than honored. Use it
+only for exotic networking where the pinned CIDRs cannot be determined.
 
 `networkPolicy.apiserverPort` is conditional when unset: `443` when explicit
 `apiserverCidr(s)` are pinned (preserves the 1.0.1 in-cluster Service
