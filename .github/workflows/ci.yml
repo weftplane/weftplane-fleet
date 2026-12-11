@@ -97,6 +97,8 @@ jobs:
           grep -oE 'fs\.[A-Za-z]+\("[a-z-]+"' cmd/agent/main.go | grep -oE '"[a-z-]+"' | tr -d '"' | sort -u > /tmp/binary-flags.txt
           # Every flag the rendered chart passes.
           helm template agent charts/agent \
+            --set cluster.name=ci-conformance \
+            --set credentials.storageClass=standard \
             --set hub.endpoint=hub.example:9443 \
             --set networkPolicy.hubCidr=10.0.0.0/8 \
             --set networkPolicy.apiserverCidr=10.96.0.0/12 \

@@ -1,23 +1,21 @@
 # §7.6 agent policy: zero inbound, destination-pinned egress (S-fleet-2.1).
-# Pinned set is EXACTLY: kube-system DNS :53, apiserver CIDR :apiserverPort,
-# hub CIDR :hubPort. allowAnyEgress=true (exotic networking only) collapses
-# the two CIDR rules to 0.0.0.0/0 — the DNS rule always stays pinned.
-# NOTE (kind): CNI enforcement sees post-DNAT destinations, so where kube-proxy
-# DNATs the apiserver Service IP to a node address:6443, apiserverCidr must be
-# the NODE CIDR and apiserverPort 6443.
+# Pinned set is EXACTLY: kube-system DNS :53, apiserver CIDR(s)
+# :apiserverPort, hub CIDR(s) :hubPort. allowAnyEgress=true (exotic
+# networking only) collapses the CIDR rules to 0.0.0.0/0 — the DNS rule
+# always stays pinned.
+#
+# CIDR sources (explicit values ALWAYS win):
+#   apiserver: networkPolicy.apiserverCidrs / apiserverCidr, else autoDetect
+#              (control-plane node InternalIPs, one rule per node)
+#   hub:       networkPolicy.hubCidrs / hubCidr, else autoDetect (podCIDR of
+#              the Core node(s); same-cluster topology only)
+# NOTE (kind): CNI enforcement sees post-DNAT destinations, so where
+# kube-proxy DNATs the apiserver Service IP to a node address:6443,
+# apiserverCidr must be the NODE CIDR and apiserverPort 6443 — exactly what
+# autoDetect derives. apiserverPort is 443 when explicit CIDRs are pinned
+# (the 1.0.1 default, in-cluster Service ClusterIP) and 6443 when the CIDRs
+# were auto-derived, unless networkPolicy.apiserverPort is set.
 {{ $any := .Values.networkPolicy.allowAnyEgress -}}
-{{- $cidrs := list -}}
-{{- if $any -}}
-  {{- $cidrs = list "0.0.0.0/0" -}}
-{{- else -}}
-  {{- if not .Values.networkPolicy.apiserverCidr -}}
-    {{- fail "networkPolicy.apiserverCidr is required unless networkPolicy.allowAnyEgress=true" -}}
-  {{- end -}}
-  {{- if not .Values.networkPolicy.hubCidr -}}
-    {{- fail "networkPolicy.hubCidr is required unless networkPolicy.allowAnyEgress=true" -}}
-  {{- end -}}
-  {{- $cidrs = list .Values.networkPolicy.apiserverCidr .Values.networkPolicy.hubCidr -}}
-{{- end -}}
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -44,17 +42,24 @@ spec:
     - to:
         - ipBlock: { cidr: 0.0.0.0/0 }
       ports:
-        - { protocol: TCP, port: {{ .Values.networkPolicy.apiserverPort }} }
+        - { protocol: TCP, port: {{ include "weftplane-agent.apiserverPort" . }} }
         - { protocol: TCP, port: {{ .Values.networkPolicy.hubPort }} }
     {{- else }}
-    # kube-apiserver
+    # kube-apiserver: one rule per resolved CIDR (auto-detected CIDRs are
+    # one per control-plane node; explicit lists can carry several).
+    {{- $apiserver := include "weftplane-agent.apiserverCidrs" . | fromJsonArray }}
+    {{- range $apiserver }}
     - to:
-        - ipBlock: { cidr: {{ .Values.networkPolicy.apiserverCidr }} }
+        - ipBlock: { cidr: {{ . }} }
       ports:
-        - { protocol: TCP, port: {{ .Values.networkPolicy.apiserverPort }} }
+        - { protocol: TCP, port: {{ include "weftplane-agent.apiserverPort" $ }} }
+    {{- end }}
     # hub
+    {{- $hub := include "weftplane-agent.hubCidrs" . | fromJsonArray }}
+    {{- range $hub }}
     - to:
-        - ipBlock: { cidr: {{ .Values.networkPolicy.hubCidr }} }
+        - ipBlock: { cidr: {{ . }} }
       ports:
-        - { protocol: TCP, port: {{ .Values.networkPolicy.hubPort }} }
+        - { protocol: TCP, port: {{ $.Values.networkPolicy.hubPort }} }
+    {{- end }}
     {{- end }}

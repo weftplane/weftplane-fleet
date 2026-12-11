@@ -1,0 +1,74 @@
+Weft Agent {{ .Chart.AppVersion }} — {{ include "weftplane-agent.name" . }} in namespace {{ .Release.Namespace }}.
+
+  Hub endpoint:   {{ include "weftplane-agent.hubEndpoint" . }}
+  Cluster name:   {{ .Values.cluster.name }}
+  StorageClass:   {{ include "weftplane-agent.storageClass" . | default "<cluster default StorageClass>" }}
+{{- if .Values.networkPolicy.allowAnyEgress }}
+  Egress:         allowAnyEgress=true takes PRECEDENCE over explicit CIDRs:
+                  the apiserver/hub rules collapse to 0.0.0.0/0 (DNS stays
+                  pinned), so explicit apiserverCidr(s)/hubCidr(s) are ignored
+{{- else }}
+  Apiserver egress: {{ join ", " (include "weftplane-agent.apiserverCidrs" . | fromJsonArray) }} :{{ include "weftplane-agent.apiserverPort" . }}
+  Hub egress:       {{ join ", " (include "weftplane-agent.hubCidrs" . | fromJsonArray) }} :{{ .Values.networkPolicy.hubPort }}
+{{- end }}
+
+WARNING — the bootstrap token is SINGLE-USE.
+  {{ .Values.cluster.bootstrapSecretRef.name }} (key {{ .Values.cluster.bootstrapSecretRef.key }})
+  is burned server-side the first time the agent presents it to obtain its
+  client certificate. The issued credential lives on the
+  {{ include "weftplane-agent.name" . }}-credentials PVC: do NOT delete that
+  PVC or move the agent to a node without it. Re-issuance on a new node is
+  refused; recovering requires minting a fresh token (:rotate-token, e.g.
+  `wftctl cluster register --rotate`) before the agent can re-bootstrap.
+
+Required values checklist (the render already enforced everything it could):
+  [ ] cluster.name — must equal the cluster name the token was minted for
+      (POST /v1/clusters); a mismatch is refused at Register.
+  [ ] hub.endpoint — set explicitly for a remote hub; the
+      weftplane-core.<hub.namespace>.svc:9443 default only resolves when the
+      agent runs in the same cluster as Core.
+  [ ] credentials.storageClass — explicit, or a cluster default StorageClass
+      with a dynamic provisioner (auto-detected on a live install). REQUIRED
+      explicitly for `helm template`/offline rendering, where lookup is empty.
+  [ ] networkPolicy.apiserverCidr(s) / hubCidr(s) — explicit, or derivable
+      from the live cluster by autoDetect. Hub auto-detection assumes Core
+      is in the SAME cluster: with an explicit hub.endpoint (remote hub) and
+      no Core pod found, the render fails and asks for hubCidr(s) rather
+      than pinning the local pod CIDR.
+  [ ] networkPolicy.apiserverPort — unset means 443 when explicit CIDRs are
+      pinned (1.0.1 behavior) and 6443 when auto-derived from node InternalIPs.
+      Set it explicitly to override.
+  [ ] networkPolicy.allowAnyEgress — true collapses the apiserver/hub rules
+      to 0.0.0.0/0 and takes precedence over explicit CIDRs (they are
+      ignored in that mode).
+  [ ] hub.ca.configMapRef.name or hub.ca.secretRef.name — the pinned
+      platform CA the agent verifies the hub certificate against.
+  [ ] signerKeys.secretName (optional; empty = observe mode) — when set, the
+      Secret MUST already carry every key in signerKeys.keys before
+      install/upgrade (a missing file fails the agent closed at boot).
+  [ ] rolebindingNamespaces — must cover every wp-* namespace that will
+      receive delivered work; the agent never creates RoleBindings itself.
+
+RBAC scope warning — rolebindingNamespaces auto-detection.
+  With networkPolicy.autoDetect=true (the default) the chart binds the agent
+  ClusterRole into EVERY namespace matching managedNamespacePrefix ({{ .Values.managedNamespacePrefix }}),
+  excluding the release namespace. That is intentional for the zero-manual
+  install, but it is broader than an explicit list. For least privilege,
+  set networkPolicy.autoDetect=false and list exactly the namespaces that
+  will receive delivered work in rolebindingNamespaces. Auto-detected and
+  explicit entries are merged and deduped; the release namespace is skipped.
+
+Verify:
+  kubectl -n {{ .Release.Namespace }} get deploy {{ include "weftplane-agent.name" . }}
+  kubectl -n {{ .Release.Namespace }} get pods -l app.kubernetes.io/name={{ include "weftplane-agent.name" . }}
+  kubectl -n {{ .Release.Namespace }} get pvc {{ include "weftplane-agent.name" . }}-credentials
+  kubectl -n {{ .Release.Namespace }} get networkpolicy {{ include "weftplane-agent.name" . }}
+  kubectl -n {{ .Release.Namespace }} get rolebindings -l app.kubernetes.io/name={{ include "weftplane-agent.name" . }}
+  kubectl -n {{ .Release.Namespace }} logs deploy/{{ include "weftplane-agent.name" . }}
+  kubectl -n {{ .Release.Namespace }} exec deploy/{{ include "weftplane-agent.name" . }} -- \
+    /weft-agent probe -state-namespace={{ .Release.Namespace }} -state-configmap={{ include "weftplane-agent.name" . }}-state
+
+The probe prints the agent's persisted state name (e.g. bootstrapping,
+connected) and always exits 0 — it is telemetry-only and never restarts the
+pod. The {{ include "weftplane-agent.name" . }}-state ConfigMap appears after
+the agent's first successful boot.

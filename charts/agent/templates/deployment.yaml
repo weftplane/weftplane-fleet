@@ -32,10 +32,10 @@ spec:
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           # Egress-only: NO container ports (§3.1 — zero inbound).
           args:
-            - -hub-endpoint={{ required "hub.endpoint is required" .Values.hub.endpoint }}
-            {{- if .Values.cluster.name }}
-            - -cluster-name={{ .Values.cluster.name }}
-            {{- end }}
+            - -hub-endpoint={{ include "weftplane-agent.hubEndpoint" . }}
+            # Render-time required: an empty name crash-loops at Register
+            # (cluster_mismatch), so fail the install instead.
+            - -cluster-name={{ required "cluster.name is required: it must equal the cluster name the bootstrap token was minted for (POST /v1/clusters)" .Values.cluster.name }}
             - -bootstrap-token-path=/var/run/weftplane/bootstrap/token
             - -ca-path=/var/run/weftplane/ca/ca.crt
             - -issued-ca-path=/var/run/weftplane/agent/ca.crt
@@ -94,12 +94,22 @@ spec:
             items:
               - key: {{ .Values.cluster.bootstrapSecretRef.key }}
                 path: token
+        # Pinned platform CA: Secret when hub.ca.secretRef.name is set,
+        # otherwise the ConfigMap.
         - name: platform-ca
+          {{- if .Values.hub.ca.secretRef.name }}
+          secret:
+            secretName: {{ .Values.hub.ca.secretRef.name }}
+            items:
+              - key: {{ .Values.hub.ca.secretRef.key }}
+                path: ca.crt
+          {{- else }}
           configMap:
-            name: {{ .Values.hub.ca.configMapRef.name }}
+            name: {{ required "hub.ca.configMapRef.name is required when hub.ca.secretRef.name is not set" .Values.hub.ca.configMapRef.name }}
             items:
               - key: {{ .Values.hub.ca.configMapRef.key }}
                 path: ca.crt
+          {{- end }}
         - name: credentials
           persistentVolumeClaim:
             claimName: {{ include "weftplane-agent.name" . }}-credentials
