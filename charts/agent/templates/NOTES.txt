@@ -4,7 +4,9 @@ Weft Agent {{ .Chart.AppVersion }} — {{ include "weftplane-agent.name" . }} in
   Cluster name:   {{ .Values.cluster.name }}
   StorageClass:   {{ include "weftplane-agent.storageClass" . | default "<cluster default StorageClass>" }}
 {{- if .Values.networkPolicy.allowAnyEgress }}
-  Egress:         allowAnyEgress=true (apiserver/hub rules collapsed to 0.0.0.0/0)
+  Egress:         allowAnyEgress=true takes PRECEDENCE over explicit CIDRs:
+                  the apiserver/hub rules collapse to 0.0.0.0/0 (DNS stays
+                  pinned), so explicit apiserverCidr(s)/hubCidr(s) are ignored
 {{- else }}
   Apiserver egress: {{ join ", " (include "weftplane-agent.apiserverCidrs" . | fromJsonArray) }} :{{ include "weftplane-agent.apiserverPort" . }}
   Hub egress:       {{ join ", " (include "weftplane-agent.hubCidrs" . | fromJsonArray) }} :{{ .Values.networkPolicy.hubPort }}
@@ -36,6 +38,9 @@ Required values checklist (the render already enforced everything it could):
   [ ] networkPolicy.apiserverPort — unset means 443 when explicit CIDRs are
       pinned (1.0.1 behavior) and 6443 when auto-derived from node InternalIPs.
       Set it explicitly to override.
+  [ ] networkPolicy.allowAnyEgress — true collapses the apiserver/hub rules
+      to 0.0.0.0/0 and takes precedence over explicit CIDRs (they are
+      ignored in that mode).
   [ ] hub.ca.configMapRef.name or hub.ca.secretRef.name — the pinned
       platform CA the agent verifies the hub certificate against.
   [ ] signerKeys.secretName (optional; empty = observe mode) — when set, the
