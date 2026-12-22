@@ -75,7 +75,9 @@ signerKeys:
 networkPolicy:
   # Derive missing values from the live cluster with Helm `lookup`:
   #   apiserver CIDRs ← control-plane node InternalIPs (/32 per node; /128 IPv6)
-  #   hub CIDRs       ← podCIDR of node(s) running weftplane-core pods
+  #   hub CIDRs       ← podCIDR of node(s) running Core pods
+  #                     (app.kubernetes.io/name=weftplane-core standalone or
+  #                     app.kubernetes.io/name=core umbrella alias)
   #   storageClass    ← default StorageClass
   # Hub-CIDR derivation is only meaningful when Core runs in the SAME
   # cluster as the agent: with an explicit hub.endpoint (remote hub) and no

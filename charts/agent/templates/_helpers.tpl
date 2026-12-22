@@ -116,7 +116,9 @@ legacy singular hubCidr.
 {{/*
 Hub egress CIDRs as a JSON list.
 Explicit hubCidrs/hubCidr ALWAYS win. Otherwise, when autoDetect is on:
-  - Core pods found in hub.namespace ⇒ the podCIDR of their node(s);
+  - Core pods found in hub.namespace (label
+    app.kubernetes.io/name in {weftplane-core, core}) ⇒ the podCIDR of
+    their node(s);
   - no Core pod and hub.endpoint EMPTY (same-cluster default) ⇒ all node
     podCIDRs;
   - no Core pod and hub.endpoint EXPLICIT (remote hub) ⇒ empty list, so
@@ -132,7 +134,7 @@ Explicit hubCidrs/hubCidr ALWAYS win. Otherwise, when autoDetect is on:
 {{- with (lookup "v1" "Pod" .Values.hub.namespace "") -}}
 {{- range (.items | default list) -}}
 {{- $labels := default (dict) .metadata.labels -}}
-{{- if eq (index $labels "app.kubernetes.io/name" | default "") "weftplane-core" -}}
+{{- if has (index $labels "app.kubernetes.io/name" | default "") (list "weftplane-core" "core") -}}
 {{- with .spec.nodeName -}}
 {{- $nodeNames = append $nodeNames . -}}
 {{- end -}}
@@ -261,7 +263,7 @@ with an explicit endpoint + explicit hubCidr(s) does not need it.
 {{- $missing = append $missing "networkPolicy.apiserverCidr or networkPolicy.apiserverCidrs — control-plane node InternalIP(s) as /32 CIDRs (autoDetect could not read Nodes)" -}}
 {{- end -}}
 {{- if not $hub -}}
-{{- $missing = append $missing "networkPolicy.hubCidr or networkPolicy.hubCidrs — podCIDR of the node(s) running weftplane-core in hub.namespace (autoDetect could not read Pods/Nodes, or hub.endpoint is explicit = remote hub)" -}}
+{{- $missing = append $missing "networkPolicy.hubCidr or networkPolicy.hubCidrs — podCIDR of the node(s) running Core pods in hub.namespace (autoDetect could not read Pods/Nodes, or hub.endpoint is explicit = remote hub)" -}}
 {{- end -}}
 {{- end -}}
 {{- $sc := include "weftplane-agent.storageClass" . -}}
