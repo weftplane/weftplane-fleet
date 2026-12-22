@@ -56,7 +56,7 @@ live cluster:
 | Value | Derivation |
 |---|---|
 | `networkPolicy.apiserverCidrs` | InternalIP of every control-plane node (label `node-role.kubernetes.io/control-plane`, legacy `.../master`), as `/32` (or `/128` for IPv6), one egress rule per node. |
-| `networkPolicy.hubCidrs` | `podCIDR` of the node(s) running Core pods (`app.kubernetes.io/name=weftplane-core`) in `hub.namespace`. If no Core pod is found: all node `podCIDR`s **only when `hub.endpoint` is empty** (same-cluster default); with an explicit `hub.endpoint` (remote hub) the list stays empty and the render fails asking for `hubCidr(s)`. |
+| `networkPolicy.hubCidrs` | `podCIDR` of the node(s) running Core pods (`app.kubernetes.io/name` is `weftplane-core` for standalone Core or `core` under the umbrella alias) in `hub.namespace`. If no Core pod is found: all node `podCIDR`s **only when `hub.endpoint` is empty** (same-cluster default); with an explicit `hub.endpoint` (remote hub) the list stays empty and the render fails asking for `hubCidr(s)`. |
 | `credentials.storageClass` | the default StorageClass (stable annotation, then the legacy beta one). |
 | `rolebindingNamespaces` | namespaces matching `managedNamespacePrefix`, excluding the release namespace. |
 
