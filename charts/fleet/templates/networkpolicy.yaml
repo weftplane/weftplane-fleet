@@ -1,6 +1,7 @@
 # §7.6 fleet controller: default-deny mesh member. Ingress ONLY from
 # the Core pod selector on 9443 (§5.9 internal API; nothing else dials
-# Fleet); egress to apiserver 443 and Core 9443 (pre-flight client).
+# Fleet); egress to apiserver 443, post-DNAT apiserver pod ports (default
+# 6443) and Core 9443 (pre-flight client).
 # Postgres: none needed — CRD-only.
 {{- if .Values.networkPolicy.enabled }}
 apiVersion: networking.k8s.io/v1
@@ -29,6 +30,17 @@ spec:
         - ipBlock: { cidr: 0.0.0.0/0 } # kube-apiserver Service CIDR — tightened by the installer
       ports:
         - { protocol: TCP, port: 443 }
+    # Post-DNAT CNIs (Calico/Canal) see the apiserver pod port after
+    # kube-proxy DNATs the Service IP to a node address.
+    {{- $podPorts := include "weftplane-fleet.apiserverPodPorts" . | fromJsonArray }}
+    {{- with $podPorts }}
+    - to:
+        - ipBlock: { cidr: 0.0.0.0/0 }
+      ports:
+        {{- range . }}
+        - { protocol: TCP, port: {{ int . }} }
+        {{- end }}
+    {{- end }}
     - to:
         - namespaceSelector:
             matchLabels:
