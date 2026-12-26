@@ -111,6 +111,8 @@ jobs:
             }
           done < /tmp/chart-flags.txt
           exit $fail
+      - name: Fleet NetworkPolicy render assertions
+        run: bash tests/chart/fleet-networkpolicy.sh
 
   docker-build:
     # Build (no push) both images so Dockerfile breakage cannot survive green

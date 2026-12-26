@@ -63,6 +63,11 @@ coreSelector: # pod labels of Core in weftplane-system
 networkPolicy:
   enabled: true
   coreNamespace: weftplane-system
+  # Extra apiserver pod ports allowed to 0.0.0.0/0 TCP alongside the pinned
+  # Service port 443. Post-DNAT CNIs (Calico/Canal) enforce after kube-proxy
+  # DNATs the kube-apiserver Service IP to node address port 6443. Empty list
+  # omits the extra rule; 443 and Core 9443 stay pinned.
+  apiserverPodPorts: [6443]
 
 resources:
   requests: { cpu: 100m, memory: 128Mi }

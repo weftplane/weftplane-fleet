@@ -567,7 +567,7 @@ spec:
 
 **Egress is pinned by default** (`networkPolicy.allowAnyEgress`, chart default `false`); the pinned set is exactly: DNS (kube-system 53), the chart-computed kube-apiserver Service/ClusterIP CIDR on 443, and the `hubEndpoint` CIDR on 9443 (a required chart value — install fails without `hubEndpoint`). `allowAnyEgress: true` swaps the two pinned CIDR rules for the `0.0.0.0/0` form and exists only for exotic networking. No other destination is permitted; the agent has no legitimate need for the Gateway, Registry, or the internet (images are pulled by kubelet, not the agent).
 
-**Fleet controller (management cluster)** — participates in the default-deny `weftplane-system` mesh: egress to the apiserver (443), Postgres (none needed — CRD-only, §4.2), Core 9443 (pre-flight client, §5.9); ingress from Core 9443 (internal API, §5.9) only from `sa/core`-authenticated mTLS peers; NetworkPolicy allows the Core pod selector to Fleet's 9443 and nothing else dials Fleet.
+**Fleet controller (management cluster)** — participates in the default-deny `weftplane-system` mesh: egress to the apiserver (443, plus the post-DNAT apiserver pod port 6443 by default via `networkPolicy.apiserverPodPorts`), Postgres (none needed — CRD-only, §4.2), Core 9443 (pre-flight client, §5.9); ingress from Core 9443 (internal API, §5.9) only from `sa/core`-authenticated mTLS peers; NetworkPolicy allows the Core pod selector to Fleet's 9443 and nothing else dials Fleet.
 
 ### 7.7 Supply chain and credential lifecycle
 

@@ -28,3 +28,8 @@ caller pin accepts only `sa/core`.
 - Deleting the state ConfigMap (`weftplane-fleet-state`) resets fleet
   state — registry rows are gone and clusters must be re-seeded via
   ClusterRegistry/Update (Fleet RBAC cannot recreate the object).
+- `networkPolicy.apiserverPodPorts` — default `[6443]`. Fleet allows egress
+  to `0.0.0.0/0` TCP on port 443 (apiserver Service) plus each listed port
+  (apiserver pod port; post-DNAT CNIs such as Calico/Canal enforce after
+  kube-proxy DNATs the Service IP to node address port 6443). Set `[]` to omit
+  the extra port rule; Core 9443 and DNS egress are unchanged.
