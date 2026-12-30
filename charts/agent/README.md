@@ -1,8 +1,34 @@
 # weftplane-agent chart
 
+[![CI](https://github.com/weftplane/weftplane-fleet/actions/workflows/ci.yml/badge.svg)](https://github.com/weftplane/weftplane-fleet/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/weftplane/weftplane-fleet)](https://github.com/weftplane/weftplane-fleet/releases)
+
 Helm chart for the Weft Agent: the egress-only control-stream client that
 runs in each workload cluster (no inbound ports; see
 [docs/design-fleet.md](https://github.com/weftplane/weftplane-fleet/blob/main/docs/design-fleet.md)).
+
+## Install and version
+
+```sh
+helm pull oci://ghcr.io/weftplane/weftplane-agent --version 1.0.5
+helm install weftplane-agent oci://ghcr.io/weftplane/weftplane-agent --version 1.0.5 \
+  -n weftplane-agent --create-namespace \
+  --set cluster.name=<registered-cluster-name> \
+  --set hub.endpoint=<hub-host>:9443
+```
+
+For a same-cluster install (agent and Core in one cluster, single-cluster /
+T2 dev) omit `hub.endpoint` to use the default
+`weftplane-core.<hub.namespace>.svc:9443`; set `hub.namespace` explicitly
+when Core runs outside `weftplane-system` (see `hub.endpoint` below). Every
+remote-hub install MUST pass `hub.endpoint`.
+
+Chart version and `appVersion` are both `1.0.5` (image tag defaults to
+`v1.0.5`; production installs pin a digest). On a live install the chart
+derives missing network CIDRs and the default StorageClass via Helm
+`lookup`; `helm template` / client dry-run has no cluster, so pass explicit
+`networkPolicy.apiserverCidr`, `networkPolicy.hubCidr` and
+`credentials.storageClass` there (see Auto-detection below).
 
 ## Required values
 
@@ -31,15 +57,54 @@ runs in each workload cluster (no inbound ports; see
 - `signerKeys.secretName` (when set) — the Secret MUST already carry every
   key listed in `signerKeys.keys` (default `cosign.pub`, `cosign.next.pub`)
   before install/upgrade; a missing file fails the agent at boot
-  (fail-closed). Empty secretName = observe mode.
+  (fail-closed). Empty secretName = observe mode. `signerKeys.strict: true`
+  is the strict-always flip: an unpinned agent refuses every delivery (the
+  normal `rejected:signature` outcome) instead of observing; pinned agents
+  enforce regardless. The Secret is mounted `0400`, never hub-delivered and
+  never read via RBAC.
+- `capabilities` — comma-joined declared capability set passed as
+  `-capabilities` (default `[log-proxy]`). Known values: `log-proxy`
+  (implemented), `defense-probe` (implied automatically when
+  `defenseProbe.enabled=true`), `policy-snapshot` (proto-frozen hook; the
+  agent ignores policy-snapshot frames until the Gate profile ships).
+  `capabilities_healthy` in the status report lists only capabilities whose
+  backing is healthy (e.g. `defense-probe` only when the probe succeeds).
+- `defenseProbe.enabled` (default `false`) — enables the read-only
+  enforcement-presence probe (design §5.8 / `design-core.md` §7.9): the
+  agent reads `ValidatingWebhookConfiguration`
+  `weftplane-gate-policy.weftplane.io` and checks owner annotation
+  `weftplane.io/webhook-owner: gate`, reporting condition `PolicyEnforced`
+  (`True` present / `False` absent or wrong owner / `Unknown` on read
+  error). The chart grants the `validatingwebhookconfigurations`
+  `get` ClusterRole rule only when enabled; Fleet surfaces the
+  result as `fleet_policy_enforced{fleet,cluster}`.
+- `rbacSync.enabled` (default `false`, opt-in) — namespace-creation hook
+  (design §7.3). The default install path pre-creates RoleBindings in the
+  `rolebindingNamespaces` list (merged with prefix auto-detection); the agent
+  SA itself never writes RoleBindings (S-fleet-2.2). Enabling the hook renders
+  a companion Deployment running the agent image's `rbac-sync` subcommand
+  under its own ServiceAccount `<agent name>-rbac-sync` that reconciles the
+  fixed agent RoleBinding into every `wp-*` namespace created after install
+  (every `rbacSync.interval`, default `30s`; release namespace skipped).
+  **Residual risk / explicit opt-in:** Kubernetes RBAC cannot constrain
+  `create` by `resourceName` or `roleRef`, so enabling the hook grants the
+  companion SA cluster-wide `rolebindings` `create` (and can therefore create
+  arbitrary RoleBindings — a privilege-escalation path if that SA is
+  compromised); its `get` is pinned to the binding name, and the process
+  writes only the fixed binding shape and never mutates a mismatched binding.
+  Setting `rbacSync.enabled=true` explicitly acknowledges this residual. For
+  least privilege leave it `false`, set `networkPolicy.autoDetect=false`, and
+  provide an explicit `rolebindingNamespaces` list (later namespaces must be
+  added to the static list).
 - `rolebindingNamespaces` — explicit `wp-*` namespaces the chart
   pre-creates RoleBindings in. Merged with namespaces auto-detected by
   `managedNamespacePrefix` and deduped; the release namespace is always
   excluded (the own-namespace binding covers it). The agent never writes
   RoleBindings itself, so an apply into a namespace missing from this list
-  fails with Forbidden. **RBAC scope:** with `autoDetect=true` (default) the
-  agent ClusterRole is bound in *every* namespace matching the prefix — broad
-  by design for a zero-manual install. For least privilege, set
+  fails with Forbidden unless `rbacSync.enabled=true` (opt-in) creates the
+  binding on the next sync. **RBAC scope:** with `autoDetect=true` (default)
+  the agent ClusterRole is bound in *every* namespace matching the prefix —
+  broad by design for a low-friction install. For least privilege, set
   `networkPolicy.autoDetect=false` and list exactly the target namespaces.
 - `networkPolicy.apiserverCidr(s)` / `hubCidr(s)` — egress pins; explicit
   values win over auto-detection, otherwise `networkPolicy.autoDetect`
@@ -58,7 +123,7 @@ live cluster:
 | `networkPolicy.apiserverCidrs` | InternalIP of every control-plane node (label `node-role.kubernetes.io/control-plane`, legacy `.../master`), as `/32` (or `/128` for IPv6), one egress rule per node. |
 | `networkPolicy.hubCidrs` | `podCIDR` of the node(s) running Core pods (`app.kubernetes.io/name` is `weftplane-core` for standalone Core or `core` under the umbrella alias) in `hub.namespace`. If no Core pod is found: all node `podCIDR`s **only when `hub.endpoint` is empty** (same-cluster default); with an explicit `hub.endpoint` (remote hub) the list stays empty and the render fails asking for `hubCidr(s)`. |
 | `credentials.storageClass` | the default StorageClass (stable annotation, then the legacy beta one). |
-| `rolebindingNamespaces` | namespaces matching `managedNamespacePrefix`, excluding the release namespace. |
+| `rolebindingNamespaces` | namespaces matching `managedNamespacePrefix`, excluding the release namespace. (The opt-in `rbacSync` companion, when enabled, separately reconciles RoleBindings for `wp-*` namespaces created after install.) |
 
 Explicit CIDR values win over auto-detection; auto-detection is a
 convenience, never an override. Two caveats:

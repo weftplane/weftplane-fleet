@@ -98,6 +98,27 @@ func (r *ReleaseReader) Fetch(ctx context.Context, ns, name string) (render.Set,
 	return set, proj, nil
 }
 
+// WorkspaceMarker reads the Core-owned workspace marker from the source
+// AgentRelease metadata without fetching its referents. present reports
+// whether the annotation key exists; callers validate its UUID shape.
+func (r *ReleaseReader) WorkspaceMarker(ctx context.Context, ns, name string) (value string, present bool, err error) {
+	if name == "" {
+		return "", false, nil
+	}
+	rel, err := r.get(ctx, ns, "agentreleases", name)
+	if err != nil {
+		return "", false, err
+	}
+	md, _ := rel["metadata"].(map[string]any)
+	anns, _ := md["annotations"].(map[string]any)
+	raw, ok := anns[WorkspaceAnnotation]
+	if !ok {
+		return "", false, nil
+	}
+	value, _ = raw.(string)
+	return value, true, nil
+}
+
 func (r *ReleaseReader) get(ctx context.Context, ns, resource, name string) (render.CR, error) {
 	if name == "" {
 		return nil, fmt.Errorf("empty %s name", resource)

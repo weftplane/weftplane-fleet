@@ -96,19 +96,27 @@ type sigMemoKey struct {
 // unverifiable deliveries (R3 enforce-when-pinned); an unpinned agent
 // observes and warns on signature-bearing deliveries.
 type DigestVerifier struct {
-	trust *TrustRoot
-	mu    sync.Mutex
-	memo  map[sigMemoKey]error
+	trust  *TrustRoot
+	strict bool // strict-always flip: unpinned refuses deliveries instead of observing
+	mu     sync.Mutex
+	memo   map[sigMemoKey]error
 }
 
 // NewDigestVerifier loads the pinned trust root; nil/empty signerPaths is
 // the unpinned observe mode.
 func NewDigestVerifier(signerPaths []string) (*DigestVerifier, error) {
+	return NewDigestVerifierMode(signerPaths, false)
+}
+
+// NewDigestVerifierMode is NewDigestVerifier with the strict-always values
+// flip (signature-ref-contract §6): strict + unpinned refuses every delivery
+// instead of observing, since no signature can verify without a pinned root.
+func NewDigestVerifierMode(signerPaths []string, strict bool) (*DigestVerifier, error) {
 	trust, err := LoadTrustRoot(signerPaths)
 	if err != nil {
 		return nil, err
 	}
-	return &DigestVerifier{trust: trust, memo: map[sigMemoKey]error{}}, nil
+	return &DigestVerifier{trust: trust, strict: strict, memo: map[sigMemoKey]error{}}, nil
 }
 
 // Verify guards one apply (F-fleet-3 steps 3–4): digest-set recompute over
@@ -153,6 +161,9 @@ func (v *DigestVerifier) verifySignature(digestSet string, revision uint64, clus
 
 func (v *DigestVerifier) verifySignatureUncached(digestSet string, revision uint64, cluster, signatureRef string) error {
 	if !v.trust.pinned {
+		if v.strict {
+			return errors.New("no trust root pinned while strict signature enforcement is enabled")
+		}
 		if signatureRef != "" {
 			slog.Warn("signature_ref on delivery but no trust root pinned — observe mode (R3 enforce-when-pinned)",
 				"cluster", cluster, "revision", revision)

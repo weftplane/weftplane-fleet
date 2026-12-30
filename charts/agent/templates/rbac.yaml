@@ -1,8 +1,9 @@
-# §7.3 exact verb table. Secrets: NONE — the agent never reads Secrets
-# (kubelet resolves every secretKeyRef; pinned public keys arrive via
-# ConfigMap). Cluster-scoped rules are read-only; all writes are wp-*
-# namespaced, bound per namespace via chart-pre-created RoleBindings —
-# the agent never writes RoleBindings (S-fleet-2.2).
+# §7.3 exact verb table. Secrets: NONE — the agent never reads Secrets via
+# the API (kubelet resolves every secretKeyRef; pinned public signing keys
+# are mounted read-only from Secret signerKeys.secretName at 0400).
+# Cluster-scoped rules are read-only; all writes are wp-* namespaced,
+# bound per namespace via chart-pre-created RoleBindings — the agent never
+# writes RoleBindings (S-fleet-2.2).
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
@@ -10,20 +11,19 @@ metadata:
   labels:
     {{- include "weftplane-agent.labels" . | nindent 4 }}
 rules:
-  # Cluster-scoped, read-only: wp-* discovery (+ probe rule, chart-gated).
-  - apiGroups: [""]
-    resources: [namespaces]
-    verbs: [get, list, watch]
   {{- if .Values.defenseProbe.enabled }}
+  # Cluster-scoped, read-only: enforcement-presence probe (chart-gated).
+  # The agent never lists cluster-scoped resources; the rbac-sync companion
+  # has its own ClusterRole.
   - apiGroups: [admissionregistration.k8s.io]
     resources: [validatingwebhookconfigurations]
-    verbs: [get, list, watch]
+    verbs: [get]
   {{- end }}
   # wp-* namespaced: SSA apply + prune of the delivered CR set (§7.3) and
   # the per-CR conditions relay (ruling C reads status.conditions via plain
   # get — no /status verb).
   - apiGroups: [agents.weftplane.io]
-    resources: [agentreleases, agentdefinitions, mpcartifacts, agentskills, agentprompts]
+    resources: [agentreleases, agentdefinitions, mcpartifacts, agentskills, agentprompts]
     verbs: [get, list, watch, create, update, patch, delete]
   # Chart-pre-created bindings: read-only, local audit only (S-fleet-2.2).
   - apiGroups: [rbac.authorization.k8s.io]

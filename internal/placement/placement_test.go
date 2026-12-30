@@ -285,3 +285,127 @@ func TestComposeDropsEmptyAnnotations(t *testing.T) {
 		t.Fatalf("annotations must carry only the revision stamp: %v", ann)
 	}
 }
+
+func fingerprintFixture() (Source, render.Set) {
+	src := Source{
+		Generation: 1,
+		Namespace:  "team-a",
+		Name:       "sre",
+		Digest:     "sha256:abc",
+		Runtime:    "kagent",
+		Values:     map[string]any{"model": "sonnet", "limits": map[string]any{"cpu": "1"}},
+	}
+	srcSet := render.Set{
+		{
+			"apiVersion": "agents.weftplane.io/v1alpha1",
+			"kind":       "AgentRelease",
+			"metadata": map[string]any{
+				"namespace": "team-a", "name": "sre", "resourceVersion": "1", "uid": "r-1",
+				"annotations": map[string]any{
+					"kubectl.kubernetes.io/last-applied-configuration": "{}",
+					"weftplane.io/workspace":                           "aaaaaaaa-aaaa-7aaa-8aaa-aaaaaaaaaaaa",
+				},
+			},
+			"spec":   map[string]any{"artifact": map[string]any{"digest": "sha256:abc"}, "values": map[string]any{"model": "sonnet"}},
+			"status": map[string]any{"observedGeneration": int64(1)},
+		},
+		{
+			"apiVersion": "agents.weftplane.io/v1alpha1",
+			"kind":       "AgentDefinition",
+			"metadata":   map[string]any{"namespace": "team-a", "name": "def-a", "resourceVersion": "2"},
+			"spec":       map[string]any{"prompt": "v1"},
+		},
+	}
+	return src, srcSet
+}
+
+func TestSourceFingerprintStripsServerFieldsAndDetectsChanges(t *testing.T) {
+	src, set := fingerprintFixture()
+	base, err := SourceFingerprint(src, set)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if base == "" {
+		t.Fatal("empty fingerprint")
+	}
+
+	// Server-populated fields and CR order must not change the fingerprint.
+	ephemeralSrc, ephemeralSet := fingerprintFixture()
+	rel := ephemeralSet[0]
+	relMeta := rel["metadata"].(map[string]any)
+	relMeta["resourceVersion"] = "99"
+	relMeta["uid"] = "r-9"
+	relMeta["generation"] = int64(7)
+	relMeta["creationTimestamp"] = "2026-12-01T00:00:00Z"
+	relMeta["managedFields"] = []any{map[string]any{"manager": "fleet"}}
+	relMeta["ownerReferences"] = []any{map[string]any{"kind": "AgentFleet", "name": "f"}}
+	relMeta["finalizers"] = []any{"agents.weftplane.io/cleanup"}
+	relMeta["deletionTimestamp"] = "2026-12-02T00:00:00Z"
+	relMeta["annotations"].(map[string]any)["kubectl.kubernetes.io/last-applied-configuration"] = `{"changed":true}`
+	rel["status"] = map[string]any{"observedGeneration": int64(9)}
+	ephemeralSet[1]["metadata"].(map[string]any)["resourceVersion"] = "8"
+	ephemeralSet[0], ephemeralSet[1] = ephemeralSet[1], ephemeralSet[0]
+	got, err := SourceFingerprint(ephemeralSrc, ephemeralSet)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != base {
+		t.Fatalf("ephemeral fields/order changed fingerprint: %s vs %s", got, base)
+	}
+
+	cases := []struct {
+		name   string
+		mutate func(*Source, render.Set)
+	}{
+		{"namespace", func(s *Source, _ render.Set) { s.Namespace = "team-b" }},
+		{"name", func(s *Source, _ render.Set) { s.Name = "other" }},
+		{"digest", func(s *Source, _ render.Set) { s.Digest = "sha256:def" }},
+		{"runtime", func(s *Source, _ render.Set) { s.Runtime = "other" }},
+		{"values", func(s *Source, _ render.Set) { s.Values["model"] = "opus" }},
+		{"referent", func(_ *Source, set render.Set) { set[1]["spec"].(map[string]any)["prompt"] = "v2" }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s, ss := fingerprintFixture()
+			tc.mutate(&s, ss)
+			changed, err := SourceFingerprint(s, ss)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if changed == base {
+				t.Fatalf("%s change did not change fingerprint", tc.name)
+			}
+		})
+	}
+}
+
+func TestRefreshTargetsPreservesMembershipAndRefreshesValues(t *testing.T) {
+	targets := []Target{
+		{Cluster: "beta", Values: map[string]any{"old": true}},
+		{Cluster: "alpha", Values: map[string]any{"old": true}},
+	}
+	src := Source{Values: map[string]any{
+		"model":  "new",
+		"limits": map[string]any{"cpu": "1", "memory": "1Gi"},
+	}}
+	overrides := []Override{{ClusterName: "alpha", Values: map[string]any{"limits": map[string]any{"cpu": "2"}}}}
+	got := RefreshTargets(targets, src, overrides)
+	if len(got) != 2 || got[0].Cluster != "beta" || got[1].Cluster != "alpha" {
+		t.Fatalf("membership/order changed: %+v", got)
+	}
+	if _, stale := got[0].Values["old"]; stale {
+		t.Fatalf("beta kept stale target value: %v", got[0].Values)
+	}
+	if got[0].Values["model"] != "new" {
+		t.Fatalf("beta did not receive refreshed source values: %v", got[0].Values)
+	}
+	if lim := got[0].Values["limits"].(map[string]any); lim["cpu"] != "1" || lim["memory"] != "1Gi" {
+		t.Fatalf("beta source values wrong: %v", lim)
+	}
+	if lim := got[1].Values["limits"].(map[string]any); lim["cpu"] != "2" || lim["memory"] != "1Gi" {
+		t.Fatalf("alpha override merge wrong: %v", lim)
+	}
+	if targets[0].Values["old"] != true {
+		t.Fatal("RefreshTargets mutated the input targets")
+	}
+}

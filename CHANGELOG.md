@@ -3,6 +3,150 @@
 Multi-cluster fleet control: AgentFleet placement, wave rollouts, and the
 weft agent.
 
+## v1.0.5 (2026-12-30)
+
+Fleet namespace default alignment (standalone vs chart): the standalone
+`weftplane-fleet` binary's `-fleet-namespace` default changed from `ai-agents`
+to `weftplane-system`, matching Core's `CORE_FLEET_NAMESPACE`/`config.fleetNamespace`
+default and the umbrella `-n weftplane-system` install. The fleet chart
+continues to pass `-fleet-namespace` explicitly as
+`.Values.fleetNamespace | default .Release.Namespace`, so chart installs stay
+release-namespace scoped unless `fleetNamespace` overrides it. Chart docs and a
+render assertion pin the chart/binary split. Umbrella or split-namespace
+installs outside `weftplane-system` must set Core's `core.config.fleetNamespace`
+and Fleet's watch namespace (`fleet.fleetNamespace`, or the umbrella release
+namespace when empty) consistently.
+
+Fleet metrics surface (design-fleet §9.3): the fleet controller's ops listener
+`:8081` now serves a Prometheus text-format `/metrics` endpoint (GET/HEAD;
+hand-rolled exposition, no new dependency) alongside `/healthz` and `/readyz`.
+It emits `fleet_rollout_wave_progress{fleet,wave,state}` (gauge: ready vs
+targeted clusters in the current wave), `fleet_revision_lag{fleet,cluster}`,
+`fleet_policy_enforced{fleet,cluster}` (defense-probe result; absent when the
+probe is not enabled), `fleet_preflight_denied_total` (one count per distinct
+cluster+reason block), `fleet_aborts_total{cause="manual"|"regression"}`, and
+`fleet_placement_failed_total{reason="RenderBudgetExceeded"|"ComposeFailed"}`
+(a placement failure also emits Event `PlacementFailed`). Agent-side
+`core_agent_*` counters remain unimplemented: they need an additive C7
+heartbeat field coordinated with Core (documented in §9.3).
+
+Agent capabilities and defense probe (design-fleet §5.8): new flags
+`-capabilities` (comma-separated; `log-proxy`, `defense-probe`,
+`policy-snapshot`) and `-defense-probe` (chart `defenseProbe.enabled`), fed
+from chart values `capabilities` and `defenseProbe.enabled`. The read-only
+probe reads `ValidatingWebhookConfiguration` `weftplane-gate-policy.weftplane.io`
+and checks `weftplane.io/webhook-owner: gate`, reporting a set-level
+`PolicyEnforced` status condition (`True` present / `False` absent or wrong
+owner / `Unknown` read error) and gating `capabilities_healthy` for
+`defense-probe`; the chart-gated ClusterRole grant is `get` on
+`validatingwebhookconfigurations` only.
+
+Namespace-creation hook (design-fleet §7.3): the agent chart gains
+`rbacSync.enabled` as an **opt-in** flag (**default `false`**, `interval:
+30s`). The default install path pre-creates RoleBindings from static
+`rolebindingNamespaces` and holds no RoleBinding writer. Setting
+`rbacSync.enabled=true` explicitly acknowledges the residual and renders a
+companion Deployment, ServiceAccount, ClusterRole and ClusterRoleBinding
+`<agent name>-rbac-sync` that run the agent image's new `rbac-sync` subcommand
+and reconcile the fixed agent RoleBinding into `wp-*` namespaces created after
+install (release namespace skipped; mismatched existing bindings are reported,
+not overwritten). The agent ServiceAccount itself never writes RoleBindings
+(S-fleet-2.2); because RBAC cannot constrain `create` by resourceName or
+`roleRef`, the enabled companion SA holds cluster-wide `rolebindings` `create`
+(so it can create arbitrary RoleBindings — a privilege-escalation residual if
+compromised) with `get` pinned to the binding name; it also holds `namespaces`
+`list` only. The agent ClusterRole drops its unused cluster-scoped `namespaces`
+rule (the companion holds `namespaces` `list`). Chart render tests assert the
+default render omits all rbac-sync resources and render the opt-in companion
+only with `--set rbacSync.enabled=true`.
+
+Signature verification strict-always values flip (signature-ref-contract §6):
+new agent flag `-strict-signatures` and chart value `signerKeys.strict`
+(default `false`). When true and no trust root is pinned, every delivery is
+refused (`rejected:signature`) instead of observed; pinned agents always
+enforce.
+
+AgentFleet workspace ownership marker: Fleet now mirrors the Core-owned
+`weftplane.io/workspace` annotation (canonical lowercase workspace UUID) from
+the source `AgentRelease` onto the `AgentFleet` on reconcile using a key-scoped
+JSON merge patch (`types.MergePatchType`), preserving Core-owned
+`agents.weftplane.io/fleet-abort` and all other metadata. Matching markers are
+a no-op (no reconcile loop); a missing or invalid source marker, an empty
+`spec.releaseRef.name`, or a source-release NotFound removes only the mirrored
+annotation key when present (fail closed — deleted/revoked releases cannot
+retain ownership), while genuinely non-NotFound source-release read errors
+(e.g. 5xx, 403, timeout) log and leave the existing marker untouched
+(documented revocation-lag residual until a later read succeeds). Fleet's chart
+Role gains `patch` on `agentfleets` for this marker sync; Kubernetes RBAC is
+resource-scoped, not field-scoped, so the grant can mutate other AgentFleet
+metadata/`spec` if the Fleet SA is compromised — Core enforces AgentFleet
+ownership from the annotation alone, with no release-name or namespace
+inference, and an admission policy can pin field/writer ownership. Design-doc
+ownership contract, RBAC residual and risk rows updated (§3.2 rule 6, §7.2,
+§10).
+
+Cross-namespace AgentRelease resolution: AgentFleets can now point at a source
+release in another namespace through the optional AgentFleet annotation
+`weftplane.io/release-namespace` (untrusted pointer, must be a valid DNS-1123
+label; absent or empty defaults to the AgentFleet namespace). Fleet resolves
+both the workspace marker and source/referent reads in that namespace, keeps
+placement `Source.Namespace` as the resolved source namespace, and keeps fleet
+status, events, persistence, keys, and finalizers in the AgentFleet namespace;
+composed/rendered CRs retain their source `metadata.namespace` (`wp-*`). An
+invalid annotation fails closed: Fleet logs a warning, treats the workspace
+marker as absent (removing only the mirrored `weftplane.io/workspace` key when
+present), never patches the pointer annotation, and fails reconcile with a
+clear error before any fallback lookup in the AgentFleet namespace. Fleet chart
+RBAC is split accordingly: the namespaced Role keeps AgentFleet
+`get/list/watch/patch`, AgentFleet status writes, events, leases, and the
+pinned state ConfigMap (the unused `agentreleases/status` rule was removed;
+Fleet is the sole writer of `AgentFleet.status`, reads source AgentReleases and
+referents read-only, and source AgentRelease status patching / the T2 `Placed`
+condition is not implemented in v1.0.x); a new get-only ClusterRole +
+ClusterRoleBinding for the Fleet SA in the release namespace grants `get` on
+`agentreleases`, `agentdefinitions`, `mcpartifacts`, `agentskills`, and
+`agentprompts` cluster-wide (no writes, no secrets). Fixed the `mpcartifacts`
+typo to `mcpartifacts` across the Fleet and agent charts and design tables; the
+Fleet RBAC render test now rejects wildcard `*` grants and asserts the exact
+Role/ClusterRole rule sets. Tests cover cross-namespace reconcile with a
+same-named decoy release in the Fleet namespace, absent/empty annotation
+defaults, invalid-label fail-closed cases, and Role/ClusterRole/Binding render
+assertions (§3.1, §3.2 rule 6, §7.2, RF-7/8/9).
+
+Same-generation source refresh and fingerprint reship trigger (design-fleet
+§3.3): same-generation refresh now rebuilds the complete placement `Source`
+(generation, namespace, name, digest, runtime, values) and recomputes
+per-cluster target values from the refreshed source plus AgentFleet overrides
+while preserving target/wave membership. Reship is triggered by a deterministic
+SHA-256 source fingerprint over source namespace/name/digest/runtime/values and
+the sanitized source CR set including referents (server-populated fields
+stripped), replacing the digest-only trigger; the last shipped fingerprint is
+recorded only after `shipWave0` completes. Any fingerprint change re-enters
+`shipWave0` with fresh-rollout/abort semantics, while unchanged source does not
+reship. Tests cover same-digest source value changes, a same-digest
+`weftplane.io/release-namespace` retarget with different values/referents, and
+the existing unchanged-source no-reship assertion.
+
+Docs/README: corrected design-fleet §7.6 NetworkPolicy drift (auto-detected
+apiserver node CIDRs `/32`, conditional `apiserverPort` 443/6443, hub podCIDR
+auto-detection, the single `0.0.0.0/0` rule collapse under
+`allowAnyEgress`), §9.1 chart values (`hub.namespace`/`hub.endpoint`/
+`hub.ca.configMapRef|secretRef`, template-required `cluster.name`,
+`weftplane-bootstrap` Secret, signer keys from a `0400` Secret not a
+ConfigMap, no CRD schemas in the agent chart, credentials PVC, `rbacSync`),
+§9.3 emitted metrics, §9.4 air-gap wording, §5.8/§11 deferral status,
+§12 StatusIngest trust boundary and new decision rows; agent/fleet chart
+READMEs now cover install/version, `capabilities`, `defenseProbe.enabled`,
+opt-in `rbacSync` (default `false`), `signerKeys.strict`, and `/metrics`; root
+README gains badges, install commands, opt-in `rbacSync` guidance, and
+corrected `tests/c7` wording. Chart versions are bumped to `1.0.5` for this
+release.
+
+Install: `helm pull oci://ghcr.io/weftplane/weftplane-fleet --version
+1.0.5` (image tag `v1.0.5`). The agent installs from its own chart:
+`helm pull oci://ghcr.io/weftplane/weftplane-agent --version 1.0.5`
+(image tag `v1.0.5`).
+
 ## v1.0.4 (2026-12-27)
 
 - Agent: hub-CIDR auto-detection now recognizes Core pods under the

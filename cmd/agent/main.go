@@ -9,7 +9,9 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"slices"
 	"strings"
+	"time"
 
 	"github.com/weftplane/weftplane-fleet/agent"
 )
@@ -17,7 +19,7 @@ import (
 func main() {
 	fs := flag.NewFlagSet("weftplane-agent", flag.ContinueOnError)
 	hubEndpoint := fs.String("hub-endpoint", "", "hub endpoint host:9443 (required)")
-	clusterName := fs.String("cluster-name", "", "cluster identity (\"\" ⇒ from the bootstrap Secret record)")
+	clusterName := fs.String("cluster-name", "", "cluster identity (required; must equal the bootstrap token's cluster)")
 	tokenPath := fs.String("bootstrap-token-path", "/var/run/weftplane/bootstrap/token", "mounted one-time bootstrap token (kubelet resolves the Secret)")
 	caPath := fs.String("ca-path", "/etc/weftplane-agent/ca.crt", "pinned platform CA bundle")
 	issuedCAPath := fs.String("issued-ca-path", "/var/run/weftplane/agent/ca.crt", "refreshed CA bundle persisted from renewal (preferred over the pinned bundle)")
@@ -28,11 +30,17 @@ func main() {
 	kubeconfig := fs.String("kubeconfig", "", "kubeconfig path (default: in-cluster)")
 	version := fs.String("version", "0.0.1-dev", "agent version")
 	prefix := fs.String("managed-namespace-prefix", "wp-", "managed namespace prefix (S3.15)")
+	capabilities := fs.String("capabilities", "log-proxy", "comma-separated declared capability set (log-proxy, defense-probe, policy-snapshot)")
+	defenseProbe := fs.Bool("defense-probe", false, "report policy enforcement presence (ValidatingWebhookConfiguration weftplane-gate-policy.weftplane.io) in status (§5.8)")
+	rbacSyncAgentName := fs.String("rbac-sync-agent-name", "", "rbac-sync: agent ServiceAccount/ClusterRole/RoleBinding name (required)")
+	rbacSyncAgentNamespace := fs.String("rbac-sync-agent-namespace", "", "rbac-sync: namespace holding the agent ServiceAccount (required)")
+	rbacSyncInterval := fs.Duration("rbac-sync-interval", 30*time.Second, "rbac-sync: reconcile period for wp-* RoleBinding creation")
 	// Trust root: pinned cosign public keys, repeatable
 	// for the {current,next} rotation overlap. Volume-mounted 0400, never
 	// hub-delivered. Unset = observe mode (R3 enforce-when-pinned).
 	var signerPaths pathList
 	fs.Var(&signerPaths, "signer-path", "pinned cosign public key path (repeatable: primary + secondary)")
+	strictSignatures := fs.Bool("strict-signatures", false, "strict-always: refuse deliveries when no trust root is pinned (default: observe mode)")
 	// Exec probe subcommand (§3.4.6): state machine name on stdout, exit 0.
 	// CertExpired and Dormant are reported verbatim (S-fleet-3.1). Parsed
 	// before the main flag set: Go's flag parsing stops at the first
@@ -44,6 +52,33 @@ func main() {
 		fmt.Println(probeState(*kubeconfig, *stateNS, *stateCM))
 		return
 	}
+	// Namespace-creation hook companion (§7.3): reconciles the fixed agent
+	// RoleBinding into every wp-* namespace, including ones created after
+	// install. Runs under its own SA — the agent SA never writes RoleBindings.
+	if len(os.Args) > 1 && os.Args[1] == "rbac-sync" {
+		if err := fs.Parse(os.Args[2:]); err != nil {
+			os.Exit(2)
+		}
+		if *rbacSyncAgentName == "" || *rbacSyncAgentNamespace == "" {
+			slog.Error("rbac-sync requires -rbac-sync-agent-name and -rbac-sync-agent-namespace")
+			os.Exit(2)
+		}
+		kube, err := agent.NewKubeClients(*kubeconfig)
+		if err != nil {
+			slog.Error("kube clients", "err", err)
+			os.Exit(1)
+		}
+		cfg := agent.RBACSyncConfig{
+			NamespacePrefix: *prefix,
+			AgentNamespace:  *rbacSyncAgentNamespace,
+			AgentName:       *rbacSyncAgentName,
+		}
+		if err := agent.RunRBACSync(context.Background(), kube.Typed, cfg, *rbacSyncInterval); err != nil {
+			slog.Error("rbac sync", "err", err)
+			os.Exit(1)
+		}
+		return
+	}
 	if err := fs.Parse(os.Args[1:]); err != nil {
 		os.Exit(2) // unknown/malformed flag: fail closed, never silent defaults
 	}
@@ -51,6 +86,14 @@ func main() {
 	if *hubEndpoint == "" {
 		slog.Error("hub-endpoint is required")
 		os.Exit(2)
+	}
+	if *clusterName == "" {
+		slog.Error("cluster-name is required")
+		os.Exit(2)
+	}
+	caps := agent.ParseCapabilities(*capabilities)
+	if *defenseProbe && !slices.Contains(caps, "defense-probe") {
+		caps = append(caps, "defense-probe")
 	}
 	cfg := agent.Config{
 		HubEndpoint:            *hubEndpoint,
@@ -60,7 +103,7 @@ func main() {
 		CertPath:               *certPath,
 		KeyPath:                *keyPath,
 		IssuedCAPath:           *issuedCAPath,
-		Capabilities:           []string{"log-proxy"},
+		Capabilities:           caps,
 		ManagedNamespacePrefix: *prefix,
 		StateNamespace:         *stateNS,
 		StateConfigMap:         *stateCM,
@@ -99,7 +142,7 @@ func main() {
 		}
 	}
 	dialer := agent.DialHub(cfg)
-	verifier, err := agent.NewDigestVerifier(cfg.SignerPaths)
+	verifier, err := agent.NewDigestVerifierMode(cfg.SignerPaths, *strictSignatures)
 	if err != nil {
 		slog.Error("trust root", "err", err)
 		os.Exit(1)
@@ -110,6 +153,9 @@ func main() {
 		os.Exit(1)
 	}
 	streamer.SetDeviationProbe(dialer.Deviation)
+	if *defenseProbe {
+		streamer.SetDefenseProbe(&agent.DefenseProbe{Getter: kube.Typed.AdmissionregistrationV1().ValidatingWebhookConfigurations()})
+	}
 	if err := streamer.Run(context.Background()); err != nil {
 		slog.Error("control stream", "err", err)
 		os.Exit(1)

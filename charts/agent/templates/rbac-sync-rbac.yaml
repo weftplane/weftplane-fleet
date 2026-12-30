@@ -1,0 +1,56 @@
+{{- if .Values.rbacSync.enabled }}
+# Namespace-creation hook companion (§7.3, opt-in via rbacSync.enabled;
+# default false): creates the fixed agent RoleBinding in wp-* namespaces
+# created after install. Separate SA so the agent SA itself never writes
+# RoleBindings (S-fleet-2.2). Kubernetes RBAC cannot constrain create by
+# resourceName or roleRef, so rolebindings create is cluster-wide and
+# enabling this hook explicitly accepts that this SA can create ARBITRARY
+# RoleBindings (a privilege-escalation path if compromised). The process
+# writes only the one fixed binding shape; the default install relies on
+# static rolebindingNamespaces pre-created bindings instead. The only other
+# grant is namespaces list (the reconciler only lists namespaces; no
+# get/watch).
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ include "weftplane-agent.name" . }}-rbac-sync
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "weftplane-agent.labels" . | nindent 4 }}
+    app.kubernetes.io/component: rbac-sync
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ include "weftplane-agent.name" . }}-rbac-sync
+  labels:
+    {{- include "weftplane-agent.labels" . | nindent 4 }}
+    app.kubernetes.io/component: rbac-sync
+rules:
+  - apiGroups: [""]
+    resources: [namespaces]
+    verbs: [list]
+  - apiGroups: [rbac.authorization.k8s.io]
+    resources: [rolebindings]
+    verbs: [create]
+  - apiGroups: [rbac.authorization.k8s.io]
+    resources: [rolebindings]
+    resourceNames: ["{{ include "weftplane-agent.name" . }}"]
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ include "weftplane-agent.name" . }}-rbac-sync
+  labels:
+    {{- include "weftplane-agent.labels" . | nindent 4 }}
+    app.kubernetes.io/component: rbac-sync
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "weftplane-agent.name" . }}-rbac-sync
+    namespace: {{ .Release.Namespace }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ include "weftplane-agent.name" . }}-rbac-sync
+{{- end }}

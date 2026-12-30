@@ -28,11 +28,20 @@ import (
 	"github.com/weftplane/weftplane-fleet/internal/server"
 )
 
+// defaultFleetNamespace matches Core's fleetNamespaceOrDefault and the
+// umbrella install namespace. The chart passes its release namespace
+// explicitly unless fleetNamespace overrides it.
+const defaultFleetNamespace = "weftplane-system"
+
+func fleetNamespaceFlag(fs *flag.FlagSet) *string {
+	return fs.String("fleet-namespace", defaultFleetNamespace, "AgentFleet watch scope (default: "+defaultFleetNamespace+"; the fleet chart passes its release namespace)")
+}
+
 func main() {
-	opsPort := flag.Int("ops-port", 8081, "ops port: /healthz /readyz")
+	opsPort := flag.Int("ops-port", 8081, "ops port: /healthz /readyz /metrics")
 	apiPort := flag.Int("api-port", 9443, "internal API port (§5.9)")
 	kubeconfig := flag.String("kubeconfig", "", "kubeconfig path (default: in-cluster)")
-	fleetNS := flag.String("fleet-namespace", "ai-agents", "AgentFleet watch scope (the fleet chart release namespace)")
+	fleetNS := fleetNamespaceFlag(flag.CommandLine)
 	stateCM := flag.String("state-configmap", "weftplane-fleet-state", "state ConfigMap name (chart-rendered; empty disables persistence)")
 	resync := flag.Duration("resync", 30*time.Second, "fleet resync period: the bound on source-digest change pickup (§3.3)")
 	flag.Parse()
@@ -147,10 +156,7 @@ func main() {
 		}
 	}()
 
-	opsMux := http.NewServeMux()
-	opsMux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(200) })
-	opsMux.HandleFunc("/readyz", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(200) })
-	opsSrv := &http.Server{Addr: fmt.Sprintf(":%d", *opsPort), Handler: opsMux}
+	opsSrv := &http.Server{Addr: fmt.Sprintf(":%d", *opsPort), Handler: opsHandler(ctl.Metrics())}
 	go func() {
 		if err := opsSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			slog.Error("ops server", "err", err)
@@ -164,6 +170,16 @@ func main() {
 	cancel()
 	_ = apiSrv.Shutdown(context.Background())
 	_ = opsSrv.Shutdown(context.Background())
+}
+
+// opsHandler is the unauthenticated ops listener: health, readiness and the
+// Prometheus metrics surface (separate from the sa/core-pinned internal API).
+func opsHandler(metrics http.Handler) http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(200) })
+	mux.HandleFunc("/readyz", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(200) })
+	mux.Handle("/metrics", metrics)
+	return mux
 }
 
 func kubeConfig(path string) (*rest.Config, error) {

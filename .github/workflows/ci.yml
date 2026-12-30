@@ -102,6 +102,7 @@ jobs:
             --set hub.endpoint=hub.example:9443 \
             --set networkPolicy.hubCidr=10.0.0.0/8 \
             --set networkPolicy.apiserverCidr=10.96.0.0/12 \
+            --set rbacSync.enabled=true \
             | sed 's/^[[:space:]]*//' | grep -oE '^- -[a-z-]+=' | sed 's/^- -//; s/=$//' | sort -u > /tmp/chart-flags.txt
           echo "Chart flags:"; cat /tmp/chart-flags.txt
           while read -r f; do
@@ -113,6 +114,14 @@ jobs:
           exit $fail
       - name: Fleet NetworkPolicy render assertions
         run: bash tests/chart/fleet-networkpolicy.sh
+      - name: Fleet namespace render assertions
+        run: bash tests/chart/fleet-namespace.sh
+      - name: Fleet RBAC render assertions
+        run: bash tests/chart/fleet-rbac.sh
+      - name: Fleet securityContext render assertions
+        run: bash tests/chart/fleet-securitycontext.sh
+      - name: Agent rbac-sync and RBAC render assertions
+        run: bash tests/chart/agent-rbac-sync.sh
 
   docker-build:
     # Build (no push) both images so Dockerfile breakage cannot survive green

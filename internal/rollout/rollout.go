@@ -335,6 +335,23 @@ func (t *Tracker) AdvanceWave() {
 // WaveIndex returns the current wave cursor.
 func (t *Tracker) WaveIndex() int { return t.waveCursor }
 
+// WaveProgress reports the current wave (1-based) and its targeted and
+// sustained-Ready cluster counts for the fleet metrics surface. A completed
+// rollout reports its final wave; a halted rollout reports zero Ready.
+func (t *Tracker) WaveProgress() (wave, ready, targeted int) {
+	if len(t.waves) == 0 {
+		return 0, 0, 0
+	}
+	idx := min(t.waveCursor, len(t.waves)-1)
+	for _, c := range t.waves[idx] {
+		targeted++
+		if !t.halted && t.streak[c] >= 2 {
+			ready++
+		}
+	}
+	return idx + 1, ready, targeted
+}
+
 // Waves exposes the computed partition.
 func (t *Tracker) Waves() [][]string { return t.waves }
 

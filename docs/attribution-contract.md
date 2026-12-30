@@ -81,12 +81,14 @@ other emitter path exists for usage records.
   `[T, T+Δ]`; a live run opens the window at the perCluster
   revision-accept time and closes it at the next rollout/abort record for
   that cluster + release.
-- **End timestamp:** `perCluster` status carries no end timestamp. An exact
+- **End timestamp:** `perCluster` status carries no end timestamp, and Fleet
+  emits none (no status-schema change ships in v1.0.x). An exact
   machine-readable window end from fleet status would be a status-schema
   change — it rides a future change if the measurement demands it. The
   window end is derived from the next rollout/abort record; no wire or
   status change.
-- **QueryDeployEvents stays DEFERRED** (both sides confirmed).
+- **QueryDeployEvents stays DEFERRED** (both sides confirmed); Fleet
+  implements no `QueryDeployEvents` handler in v1.0.x.
 
 ## Measurement structure
 

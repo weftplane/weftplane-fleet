@@ -40,8 +40,8 @@ Non-goals: Fleet does not evaluate policy (Gate, C5 — Fleet only *sequences* o
 | NG-F3 | Hosting the control-stream endpoint, credential store, or shard ring | Core (`design-core.md` §3.1 Hub). C7 defines the wire; Core defines the endpoint, ring, and fan-in. |
 | NG-F4 | Telemetry ingestion or cost metering | Lens (C9). Agents emit OTel directly to Lens collectors; the control stream carries only status/health/log frames. |
 | NG-F5 | Cluster identity, bootstrap-token custody, revocation lists | Core (`design-core.md` §4.1 `iam.clusters`, §6.6). Fleet keeps a placement projection (§4.3). |
-| NG-F6 | OCM / Sveltos / Rancher integration | Evaluated and rejected (§12); may be revisited as delivery adapters in a future release. |
-| NG-F7 | AgentWorkflow / cross-cluster orchestration of workflows | Out of scope for v1.0.0 ([design-platform.md](https://github.com/weftplane/weftplane/blob/main/docs/design-platform.md) non-goals). |
+| NG-F6 | OCM / Sveltos / Rancher integration | Evaluated and rejected (§12); intentionally deferred in v1.0.x — may be revisited as delivery adapters in a future release. |
+| NG-F7 | AgentWorkflow / cross-cluster orchestration of workflows | Intentionally deferred / out of scope for v1.0.x ([design-platform.md](https://github.com/weftplane/weftplane/blob/main/docs/design-platform.md) non-goals); no orchestration code ships. |
 
 ## 3. Architecture
 
@@ -78,23 +78,24 @@ Non-goals: Fleet does not evaluate policy (Gate, C5 — Fleet only *sequences* o
 | Fleet internal API | ConnectRPC service for Core: delivery pull, status ingest, cluster-registry sync (§5.9); outbound client to Core for the Gate pre-flight (§5.9) | C7-companion |
 | Weft Agent | Bootstrap/join, verify + SSA-apply per-cluster CR sets, ack/status fan-in, log proxy, cert renewal, local state + resume | §3.4, §5 |
 
-**Topology placement** ([design-platform.md](https://github.com/weftplane/weftplane/blob/main/docs/design-platform.md) §7): Fleet's controller runs in the management cluster (T2/T3). T1 deployments do not use Fleet: placement is the local Operator's (`design-operator.md` §4.11 `Placed`, standalone/T1 row) and an `AgentFleet` created in T1 is rejected by CEL with `fleetRequiresT2` (Fleet not installed ⇒ the CR is inert-but-present, `design-operator.md` §4.8 pattern). The Weft Agent runs only in workload clusters.
+**Topology placement** ([design-platform.md](https://github.com/weftplane/weftplane/blob/main/docs/design-platform.md) §7): Fleet's controller runs in the management cluster (T2/T3). T1 deployments do not use Fleet: placement is the local Operator's (`design-operator.md` §4.11 `Placed`, standalone/T1 row) and an `AgentFleet` created in T1 is rejected by CEL with `fleetRequiresT2` (Fleet not installed ⇒ the CR is inert-but-present, `design-operator.md` §4.8 pattern). The Weft Agent runs only in workload clusters. In the default/umbrella install Fleet runs in `weftplane-system` and watches `AgentFleet`s there, while Core creates source `AgentRelease`s in project namespaces (`wp-{ws}-{proj}-{hash8}`); an `AgentFleet` therefore points at a source release in another namespace with `spec.releaseRef.name` plus the optional `weftplane.io/release-namespace` annotation (§3.2), and Fleet resolves that source read-only across namespaces (§7.2). Rendered CRs keep their source `metadata.namespace` (`wp-*`); the AgentFleet namespace owns fleet status, events, persistence, keys, and finalizers only.
 
 ### 3.2 Placement engine
 
-Inputs: `AgentFleet.spec` (`design-operator.md` §4.7) — `releaseRef` (source `AgentRelease`, same namespace), `placement.clusterSelector` (label selector), `placement.overrides[]` (`clusterName` + `values`, same `ValueSource` shape as `AgentRelease.spec.values`), `placement.strategy`.
+Inputs: `AgentFleet.spec` (`design-operator.md` §4.7) — `releaseRef` (source `AgentRelease` name), resolved in the source namespace: `AgentFleet.metadata.annotations["weftplane.io/release-namespace"]` when present and non-empty, otherwise the AgentFleet namespace. The annotation is an untrusted pointer validated as a DNS-1123 label (`[a-z0-9]([-a-z0-9]*[a-z0-9])?`, 1–63 chars); an invalid value fails closed (§3.2 rule 6). Placement's source identity is resolved source namespace + `releaseRef.name`; composed/rendered CRs keep each source CR's `metadata.namespace` (`wp-*` project namespaces), while fleet status, events, persistence, keys, and finalizers remain scoped to the AgentFleet namespace. Other inputs: `placement.clusterSelector` (label selector), `placement.overrides[]` (`clusterName` + `values`, same `ValueSource` shape as `AgentRelease.spec.values`), `placement.strategy`.
 
 Rules (binding):
 
 1. **Selector scope.** `clusterSelector` matches against the **Fleet cluster registry** — the placement projection of Core's `iam.clusters` (name + labels + status), synchronized per §4.3. A cluster participates in placement only when its registry entry is `connected` or `registered` (never `retired`/revoked). Clusters `unreachable` > 24 h are excluded from *new* placements but keep their last applied revision (no implicit removal).
 2. **`target.cluster` is never an `AgentRelease` field**: Core routes a deploy with `target.cluster` by creating/patching an `AgentFleet` (`design-core.md` §5.3); the source `AgentRelease.spec` carries no cluster field. Fleet derives per-cluster objects; it never rewrites the source release.
-3. **Determinism.** Placement is a pure function of (AgentFleet generation, source release digests, override set, registry snapshot): same inputs ⇒ byte-identical per-cluster CR set. Overrides merge into `spec.values` by key; an override may not change `spec.artifact.digest` (per-cluster artifact divergence is a **new** AgentFleet, not an override — CEL on `AgentFleet`: `override.values` only).
+3. **Determinism.** Placement is a pure function of (AgentFleet generation, resolved source snapshot — namespace/name/digest/runtime/values and source CR set including referents with server-generated fields stripped — override set, registry snapshot): same inputs ⇒ byte-identical per-cluster CR set. Overrides merge into `spec.values` by key; an override may not change `spec.artifact.digest` (per-cluster artifact divergence is a **new** AgentFleet, not an override — CEL on `AgentFleet`: `override.values` only).
 4. **Render budget.** The per-cluster CR set is bounded: 1 MiB per desired-state message (§5.6) and a 4 MiB absolute render budget per cluster (larger ⇒ `PlacementFailed reason=RenderBudgetExceeded`, event on the AgentFleet, no partial delivery).
 5. **Joining clusters.** A cluster added to the selector mid-rollout receives the *current* fleet revision (not replayed historical waves) and is marked in `status.perCluster` as `joined: true`; its first revision is assigned from the same per-cluster monotonic sequence.
+6. **Ownership marker (Core-enforced).** `AgentFleet.metadata.annotations["weftplane.io/workspace"]` is the Core-owned owning-workspace UUID marker; Core enforces AgentFleet ownership from this annotation only — never from release-name or namespace inference. On each reconcile Fleet reads the source `AgentRelease` from the resolved source namespace (`weftplane.io/release-namespace` DNS-1123 label when non-empty, otherwise the AgentFleet namespace) and mirrors the Core-stamped marker from `AgentRelease.metadata.annotations["weftplane.io/workspace"]` onto the AgentFleet in its own namespace with a key-scoped JSON merge patch (`types.MergePatchType`) that never touches Core-owned `agents.weftplane.io/fleet-abort`, the `weftplane.io/release-namespace` pointer, or other metadata: a canonical lowercase UUID (`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`) is copied; a release that exists without a marker, or with a non-canonical marker, removes only the Fleet-mirrored key (`null`) when present; an empty `spec.releaseRef.name` or a source-release NotFound likewise removes only the Fleet-mirrored key when present (fail closed — no stale ownership survives release deletion/revocation); a matching value is a no-op (no reconcile loop); an invalid `weftplane.io/release-namespace` value is treated as an absent marker (warning logged, only the Fleet-mirrored key removed when present) and reconcile fails with a clear error before any source lookup against the AgentFleet namespace (fail closed — never falls back); genuinely non-NotFound source-release read errors (e.g. 5xx, 403, timeout) are logged and leave the existing annotation untouched — a documented revocation-lag residual until a later reconcile read succeeds, trading delayed fail-closed against deleting ownership on non-NotFound API errors (removing on all read errors would be the strict fail-closed alternative).
 
 ### 3.3 Rollout controller
 
-The rollout controller turns a new AgentFleet generation (or a change to the source release's resolved digests) into **one monotonic per-cluster revision** per target cluster (§5.5), then walks the strategy.
+The rollout controller turns a new AgentFleet generation (or a change to the source fingerprint — resolved source namespace/name/digest/runtime/values or source CR set including referents, server-generated fields stripped) into **one monotonic per-cluster revision** per target cluster (§5.5), then walks the strategy. On a same-generation source refresh, Fleet rebuilds the full placement `Source` and recomputes per-cluster target values from the refreshed source plus AgentFleet overrides (preserving target/wave membership); an unchanged source fingerprint does not reship, while any fingerprint change triggers the `shipWave0` reship path (including fresh-rollout/abort semantics).
 
 - **Strategies** (`design-operator.md` §4.7): `all-at-once` (one wave, all targets), `rolling` (steps of `targetPercent` with `pauseDuration`), `canary` (rolling whose first step is a single cluster — lowest stable index in the target set — acting as the canary).
 - **Wave gating.** A wave ships only when every cluster of the previous wave reports the revision applied + verified + `Ready=True` from the workload cluster (via status fan-in, §5.9), or — time-based fallback — when its `pauseDuration` elapses **and** every prior-wave cluster has either (a) reported the revision applied+Ready, or (b) been marked `unreachable` by the hub (45 s heartbeat deadline, §5.4); the latter emits a warning Event `WaveAdvancedUnverified{clusters}` and counts toward auto-abort hysteresis. Status merely absent (not reported, not yet `unreachable`) blocks the fallback; the regression gate is authoritative when reports exist.
@@ -129,12 +130,12 @@ State is recoverable from local persistence (§3.4.4) after a pod restart; `dorm
 
 ### 3.5 Delivery modes
 
-Per [design-platform.md](https://github.com/weftplane/weftplane/blob/main/docs/design-platform.md), Fleet materializes per-cluster state via two modes. **v1.0.0 ships mode (a) only**; mode (b) is specified here and scheduled with its residual risk (§11).
+Per [design-platform.md](https://github.com/weftplane/weftplane/blob/main/docs/design-platform.md), Fleet materializes per-cluster state via two modes. **v1.0.x ships mode (a) only**; mode (b) is specified here and deferred with its residual risk (open question 2 in §11, RF-6).
 
 | Mode | Path | Verification | Status |
 |---|---|---|---|
 | **(a) Control stream (default)** | Fleet → Core hub (delivery pull, §5.9) → `events.agent_desired_state` → C7 stream → agent verifies + SSA-applies | Agent verifies cosign signature + digest-set before apply (§7.5) | Real-time ack/status fan-in |
-| **(b) GitOps (enterprise option)** | Fleet commits the rendered per-cluster CR set + detached cosign signature to a user-specified repo/branch; the cluster's GitOps engine applies them | Verification before apply requires a verifier in-cluster: either the optional per-cluster Gate (defense-in-depth, §7.5) or the agent's **verify-and-report loop** (agent list/watches `wp-*` CRs, checks the `fleet-revision` annotation against the repo's signed digest-set, reports `FleetVerified`/`FleetVerificationFailed` on the stream). Detection-only; the blocking residual is open (§11) | Wave progress is Git-commit + agent-report based; delivery SLOs do not apply |
+| **(b) GitOps (enterprise option)** | Fleet commits the rendered per-cluster CR set + detached cosign signature to a user-specified repo/branch; the cluster's GitOps engine applies them | Verification before apply requires a verifier in-cluster: either the optional per-cluster Gate (defense-in-depth, §7.5) or the agent's **verify-and-report loop** (agent list/watches `wp-*` CRs, checks the `fleet-revision` annotation against the repo's signed digest-set, reports `FleetVerified`/`FleetVerificationFailed` on the stream). Detection-only; the blocking residual is open (§11). **Not shipped in v1.0.x:** mode (b) is deferred (§11 Q2, RF-6); mode (a) is the only delivery path. | Wave progress is Git-commit + agent-report based; delivery SLOs do not apply |
 
 In both modes the source of truth is the CR set in the management cluster ([design-platform.md](https://github.com/weftplane/weftplane/blob/main/docs/design-platform.md): CRs are the desired-state truth); the rendered payload is a deterministic projection re-derivable on demand.
 
@@ -152,9 +153,9 @@ The `AgentFleet` schema is owned by `design-operator.md` §4.7 ("schema defined 
 | `perCluster[].revision` | the cluster's current monotonic revision (§5.5) | |
 | `perCluster[].conditions[]` | fan-in from the agent via status ingest: `Applied`, `Verified` (signature-verification result), `Ready`, `SyncFailed` | |
 
-Fleet also patches the **source** `AgentRelease` `/status` subresource to set the `Placed` condition only (T2 row of `design-operator.md` §4.11) — condition-scoped patches that never touch conditions owned by others (`Ready`/`PolicyCompliant`/`Verified` are the Operator's/Gate's).
+Fleet is the sole writer of `AgentFleet.status` (§4.2, §5.9) and reads source `AgentRelease`s and their referents **read-only** from the resolved source namespace (§3.2). Patching the source `AgentRelease` `/status` subresource to set the T2 `Placed` condition (T2 row of `design-operator.md` §4.11) is **not implemented in v1.0.x** (deferred), and Fleet holds no `agentreleases/status` write grant (§7.2).
 
-Pre-flight bindings (`design-gate.md` §6.6: "`decisionId` + revision are recorded on both chains") are recorded in Gate's and Core's audit chains; Fleet surfaces the outcome as a k8s Event on the AgentFleet (reason `PreflightDenied`/`PreflightAllowed`, message carrying `decisionId` + revision) — no new status field, so **no C4 schema change is required** (the `conditions` list is an open `metav1.Condition` set).
+Pre-flight bindings (`design-gate.md` §6.6: "`decisionId` + revision are recorded on both chains") are recorded in Gate's and Core's audit chains; Fleet surfaces a denial as a k8s Event on the AgentFleet (reason `PreflightBlocked`, message carrying cluster, revision and the block detail) and mirrors it on the `Placed` condition (`False`/`PreflightBlocked`). An allowed shipment emits no dedicated event (`decisionId` rides the signature binding). No new status field is required, so **no C4 schema change is required** (the `conditions` list is an open `metav1.Condition` set).
 
 Worked example (fleet of three, mid-rollout):
 
@@ -186,7 +187,7 @@ status:
 
 ### 4.2 Fleet state (CRD-only discipline)
 
-Fleet adds **no database schema in v1.0.0** (no `fleet` schema in Postgres; the [design-platform.md](https://github.com/weftplane/weftplane/blob/main/docs/design-platform.md) §5.2 store table is untouched). Durable state lives in:
+Fleet adds **no database schema in v1.0.x** (no `fleet` schema in Postgres; the [design-platform.md](https://github.com/weftplane/weftplane/blob/main/docs/design-platform.md) §5.2 store table is untouched). Durable state lives in:
 
 1. `AgentFleet` CRD status — placement result, per-cluster revisions, wave cursor, conditions (§4.1).
 2. Source CRs (`AgentRelease` et al.) — digests and values; Fleet re-reads them via informer caches. Fleet needs **no Registry access**: artifact digests are already pinned write-time (`design-operator.md` §5.4), so rendering is CR-only.
@@ -357,9 +358,10 @@ T2 log streaming (`design-core.md` §6.5, proxy mode):
 
 `design-gate.md` assigns Fleet the **C7 transport** for the optional per-cluster defense-in-depth Gate; the profile semantics stay Gate's. C7 freezes these hooks as follows:
 
-- **Policy snapshot:** `io.weftplane.agent.policy_snapshot` carries the cosign-signed policy bundle ("cosign-verified against a platform-managed trust root before activation") plus its `policy_set_hash`. The agent verifies the bundle signature against its pinned roots **before storing or forwarding it**, and refuses unsigned/unverifiable bundles (fail closed, mirroring `design-gate.md` §6.5).
-- **Audit forwarding:** per-cluster Gate decisions forward to the management chain over the same stream (`io.weftplane.agent.audit_forward`, `wefteventversion` 1) — frames are relayed by Core into the management Gate's chain, which remains the **only** `gate`-schema writer (`design-gate.md` §6.7). Forwarded frames are integrity-protected by the stream's mTLS + the bundle hash; the management Gate re-verifies before appending.
-- **Enforcement-presence probe (workload counterpart of `design-core.md` §7.9):** when the profile is enabled (chart value), the agent reads `ValidatingWebhookConfiguration` `weftplane-gate-policy.weftplane.io` / owner annotation `weftplane.io/webhook-owner: gate` (`design-operator.md` §3.4 rule 6) — **read-only** — and reports presence/absence in `io.weftplane.agent.status`; Fleet surfaces a per-cluster `PolicyEnforced` gauge. Absence while the profile is enabled is an alarm, not a silent degrade (the alarm-not-silent-degrade pattern).
+- **Policy snapshot:** `io.weftplane.agent.policy_snapshot` carries the cosign-signed policy bundle ("cosign-verified against a platform-managed trust root before activation") plus its `policy_set_hash`. Contract: the agent verifies the bundle signature against its pinned roots **before storing or forwarding it**, and refuses unsigned/unverifiable bundles (fail closed, mirroring `design-gate.md` §6.5). **Not implemented in v1.0.x:** the agent's dispatch ignores this frame by default — distribution mechanics are open question 1 (§11).
+- **Audit forwarding:** per-cluster Gate decisions forward to the management chain over the same stream (`io.weftplane.agent.audit_forward`, `wefteventversion` 1) — frames are relayed by Core into the management Gate's chain, which remains the **only** `gate`-schema writer (`design-gate.md` §6.7). Forwarded frames are integrity-protected by the stream's mTLS + the bundle hash; the management Gate re-verifies before appending. **Not implemented in v1.0.x:** the agent ignores this frame by default (same open question).
+- **Enforcement-presence probe (workload counterpart of `design-core.md` §7.9) — implemented:** enabled by the agent flag `-defense-probe` (chart `defenseProbe.enabled`, which also grants the read-only `validatingwebhookconfigurations` ClusterRole rule, §7.3). The agent reads `ValidatingWebhookConfiguration` `weftplane-gate-policy.weftplane.io` and checks the owner annotation `weftplane.io/webhook-owner: gate` (`design-operator.md` §3.4 rule 6) — **read-only** — and reports the result in `io.weftplane.agent.status` as condition `PolicyEnforced`: `True`/`PolicyEnforcementPresent` (present and gate-owned), `False`/`PolicyEnforcementAbsent` (NotFound) or `False`/`PolicyOwnerMismatch` (present but not gate-owned), `Unknown`/`PolicyProbeFailed` (read error or no client). The probe result is a set-level condition (no kind/namespace/name: it reports the webhook configuration's existence, not per-object readiness). `capabilities_healthy` includes `defense-probe` only when the probe reports a non-Unknown status; the probe read is bounded by a 5 s timeout so it cannot stall the heartbeat. Fleet relays the condition and surfaces a per-cluster `fleet_policy_enforced{fleet,cluster}` gauge (1 True, 0 False/Unknown; absent when the probe is not enabled — §9.3). Absence while the profile is enabled is an alarm, not a silent degrade (the alarm-not-silent-degrade pattern).
+- **Policy-snapshot and audit-forward distribution — profile-dependent (deferred to the Gate profile):** the C7 frames `io.weftplane.agent.policy_snapshot` and `io.weftplane.agent.audit_forward` are frozen in the proto, but the agent does not act on them yet (default-ignored dispatch): the bundle format, materialization location and management-chain append format are open question 1 (§11) and belong to the Gate profile (`design-gate.md`). No agent-side signature verification/forwarding of these frames ships in v1.0.x; until the profile ships, per-cluster Gate policy is provisioned out-of-band.
 - The per-cluster Gate **can only add denies** (`design-gate.md` §6.6.3); its absence is never a violation — the management pre-flight is the enforcement point (§7.5).
 
 ### 5.9 Fleet internal API (hub-to-spoke)
@@ -417,7 +419,7 @@ Core/GitOps            apiserver            Fleet controller              Core h
   │ see §3.2)           │                    │ 2 merge overrides; render per-cluster CR set
   │                     │                    │ 3 assign per-cluster revision (monotonic, §5.5)
   │                     │                    │ 4 preflight via Core (§5.9): deny ⇒ ship nothing,
-  │                     │                    │    Event PreflightDenied(decisionId, revision)
+  │                     │                    │    Event PreflightBlocked(cluster, revision, reason)
   │                     │                    │ 5 cosign-sign digest-set (§7.5)
   │                     │                    │ 6 wave cursor: ship wave-1 clusters
   │                     │                    │    (hub pulls via DesiredState.GetCurrent, §5.9)
@@ -476,35 +478,42 @@ Inherits [design-platform.md](https://github.com/weftplane/weftplane/blob/main/d
 
 ### 7.2 Management-cluster RBAC (`sa/fleet`)
 
-Exact verb table (deny-by-default; anything absent is denied):
+Exact verb tables (deny-by-default; anything absent is denied).
+
+Namespaced Role + RoleBinding (in the Fleet release namespace, default `weftplane-system`):
 
 | Resource | Verbs | Why |
 |---|---|---|
-| `agents.weftplane.io/agentfleets` | get, list, watch | placement input |
+| `agents.weftplane.io/agentfleets` | get, list, watch, patch | placement input; key-scoped merge patch mirrors `weftplane.io/workspace` (§3.2 rule 6) |
 | `agents.weftplane.io/agentfleets/status` | update, patch | Fleet-owned status (§4.1) — condition-scoped patches only |
-| `agents.weftplane.io/agentreleases` | get, list, watch | `releaseRef` source + digest read |
-| `agents.weftplane.io/agentreleases/status` | update, patch | `Placed` condition only (T2 ack, `design-operator.md` §4.11) |
-| `agents.weftplane.io/agentdefinitions, mpcartifacts, agentskills, agentprompts` | get, list, watch | render inputs (referential reads) |
 | `events.k8s.io/events` | create, patch, update | EventRecorder |
 | `coordination.k8s.io/leases` | get, create, update | leader election |
+| `configmaps` (pinned `resourceNames: [<release>-state]`) | get, patch, update | projection mirror state ConfigMap (§4.2); never created by the SA |
 | `secrets` | **none** | The cosign signing key is **volume-mounted** from its Secret, not RBAC-read; no code path reads Secret objects via the API |
 
-No cluster-scoped verbs. Fleet holds no RBAC on `agentpolicies` (Gate's), `agentworkflows` (post-v1.0.0), or any core type.
+ClusterRole + ClusterRoleBinding (cluster-wide, read-only, subject = Fleet SA in the release namespace only):
+
+| Resource | Verbs | Why |
+|---|---|---|
+| `agents.weftplane.io/agentreleases` | get | cross-namespace source release read when `weftplane.io/release-namespace` points at a project namespace (`wp-*`) |
+| `agents.weftplane.io/agentdefinitions, mcpartifacts, agentskills, agentprompts` | get | render inputs (get-only referential reads) in the resolved source namespace |
+| `secrets` | **none** | same as above; the ClusterRole grants no Secret access |
+
+Fleet holds no cluster-scoped write verbs: the only cluster-scoped grant is the get-only ClusterRole above, because project namespaces are created after install and a namespaced Role in the Fleet release namespace would miss them. Fleet is the sole writer of `AgentFleet.status` and holds no `agentreleases/status` write grant; source `AgentRelease` status patching (T2 `Placed` condition, `design-operator.md` §4.11) is **not implemented in v1.0.x** (deferred). Fleet holds no RBAC on `agentpolicies` (Gate's), `agentworkflows` (deferred; not in v1.0.x), or any core type. The main-resource `agentfleets` `patch` grant is used only for the `weftplane.io/workspace` annotation merge patch (§3.2 rule 6); `agents.weftplane.io/fleet-abort`, `weftplane.io/release-namespace`, and all other metadata remain Core-owned and untouched. **Residual risk (RBAC field scope):** Kubernetes RBAC verbs are resource-scoped, not field-scoped: the main-resource `agentfleets` `patch` grant lets a compromised Fleet SA mutate other AgentFleet metadata or `spec` (including `weftplane.io/workspace`, `weftplane.io/release-namespace`, or `releaseRef`), not just the workspace annotation. Core trusts `weftplane.io/workspace` as the sole ownership authority, so mitigate with an admission policy pinning which writers/fields may set ownership metadata (or a future field-scoped write path); Fleet code itself issues only the key-scoped merge patch above. **Residual risk (cross-namespace source pointer and read scope):** `weftplane.io/release-namespace` is an untrusted pointer on AgentFleet metadata; Fleet validates it as a DNS-1123 label and resolves it fail-closed (invalid values remove only the mirrored marker and fail the reconcile with no fallback to the AgentFleet namespace), and the ClusterRole reads source CRs cluster-wide with `get` only (no writes, no secrets) because project namespaces appear after install. A writer able to set AgentFleet metadata could point source resolution at another namespace's `AgentRelease`; ownership remains Core-enforced from the copied workspace marker, and admission policy should pin who may write the AgentFleet annotations.
 
 ### 7.3 Weft Agent RBAC (workload cluster)
 
-Exact verb table for the agent's ServiceAccount (per-cluster authorization: "restricted to the `wp-*` namespaces it manages … no secret reads, no cluster-scoped writes"). `wp-*` rows are granted via a chart-installed `ClusterRole` bound **per namespace** by RoleBindings the **chart pre-creates** in each `wp-*` namespace it discovers, plus a namespace-creation hook that adds the binding for namespaces created later — **the agent never writes RoleBindings** (Kubernetes RBAC cannot constrain a `roleRef`, so agent-writable bindings would permit binding any ClusterRole in the cluster):
+Exact verb table for the agent's ServiceAccount (per-cluster authorization: "restricted to the `wp-*` namespaces it manages … no secret reads, no cluster-scoped writes"). `wp-*` rows are granted via a chart-installed `ClusterRole` bound **per namespace** by RoleBindings the **chart pre-creates** in each `wp-*` namespace it discovers (explicit `rolebindingNamespaces` merged with prefix auto-detection, minus the release namespace where the own-namespace Role lives) — **the agent never writes RoleBindings** (Kubernetes RBAC cannot constrain a `roleRef`, so agent-writable bindings would permit binding any ClusterRole in the cluster). An optional namespace-creation hook can add the binding for namespaces created later: the `rbacSync` companion Deployment (`charts/agent`, **opt-in — `rbacSync.enabled` defaults to `false`**). When explicitly enabled, it runs the agent image's `rbac-sync` subcommand under its own ServiceAccount `<agent name>-rbac-sync` (default `weftplane-agent-rbac-sync`), polls namespaces every `rbacSync.interval` (default 30s), and creates the single fixed RoleBinding shape (name `<agent name>`, ClusterRole `<agent name>`, subject `ServiceAccount/<agent name>` in the release namespace) in each `wp-*` namespace except the release namespace. Because RBAC cannot constrain `create` by `resourceName` or `roleRef`, that companion SA holds cluster-wide `rolebindings` `create` plus `get` pinned to `resourceNames: [<agent name>]`. **Residual risk (accepted only by explicit opt-in):** with `create` the companion SA can create arbitrary RoleBindings — a privilege-escalation path if the companion is compromised — even though the process writes only the fixed binding shape and never mutates an existing binding (a mismatch is reported, not overwritten). The companion SA also holds `namespaces` `list` only (the reconciler only lists namespaces). The default install leaves `rbacSync.enabled: false` and uses static `rolebindingNamespaces` pre-created bindings, so the agent holds no RoleBinding writer; enabling the hook explicitly acknowledges the residual, and least privilege also sets `networkPolicy.autoDetect: false` with an explicit `rolebindingNamespaces` list (later namespaces must be added to the static list).
 
 | Resource | Scope | Verbs | Why |
 |---|---|---|---|
-| `namespaces` | cluster | get, list, watch | discover `wp-*` namespaces (read-only; the only cluster-scoped rule) |
-| `validatingwebhookconfigurations` | cluster | get, list, watch | per-cluster enforcement probe (§5.8; chart-gated) |
-| `agents.weftplane.io/agentreleases, agentdefinitions, mpcartifacts, agentskills, agentprompts` | `wp-*` | get, list, watch, create, update, patch, delete | SSA apply + prune of the delivered CR set |
-| `rolebindings` (`rbac.authorization.k8s.io`) | `wp-*` | get | read the chart-pre-created bindings for local audit; bindings are pre-provisioned only by the chart + namespace-creation hook — the agent never writes them |
+| `validatingwebhookconfigurations` | cluster | get | per-cluster enforcement probe (§5.8; chart-gated; the only cluster-scoped rule on the agent SA) |
+| `agents.weftplane.io/agentreleases, agentdefinitions, mcpartifacts, agentskills, agentprompts` | `wp-*` | get, list, watch, create, update, patch, delete | SSA apply + prune of the delivered CR set |
+| `rolebindings` (`rbac.authorization.k8s.io`) | `wp-*` | get | read the chart-pre-created bindings for local audit; bindings are pre-provisioned only by the chart + the opt-in separate `rbac-sync` companion SA — the agent SA never writes them |
 | `pods` | `wp-*` | get, list, watch | log-stream scoping (§5.7) |
 | `pods/log` | `wp-*` | get | log streaming |
 | `configmaps`, `leases` (coordination) | agent's own namespace | get, list, watch, create, update, patch | local state (§3.4.4) + leader election |
-| `secrets` | — | **none** | The agent never reads Secrets; pinned public keys arrive via ConfigMap, kubelet resolves all `secretKeyRef`s |
+| `secrets` | — | **none** | The agent never reads Secrets via the API; pinned public keys arrive as a kubelet-mounted `0400` Secret (`signerKeys.secretName`), and kubelet resolves all `secretKeyRef`s |
 
 The rendered CR set can never require more than this: children are namespaced and secret-free (`design-operator.md` §7.6), so the agent never needs a cluster-scoped write or a secret read to apply Fleet state.
 
@@ -518,7 +527,7 @@ The per-cluster authorization requirement, mapped to mechanisms (each row is ind
 | "publish status only for cluster X" | Hub fan-in relays to `StatusIngest(cluster=cert-identity)`; mismatch refused+audited |
 | "denied and audited" | Hub audit rows for every violated frame (Core `events.audit_log`, actor `agent`); agent reports the violation frame |
 | SA restricted to `wp-*` + resource types it applies | §7.3 verb table; rendered manifests cannot exceed it (`design-operator.md` §7.6) |
-| "no secret reads, no cluster-scoped writes" | §7.3 (`secrets: none`; only cluster-scoped rule is read-only namespace/VWC discovery) |
+| "no secret reads, no cluster-scoped writes" | §7.3 (`secrets: none`; the only cluster-scoped rule on the agent SA is read-only `get` on `validatingwebhookconfigurations` for the chart-gated defense probe) |
 | "validated against the published CRD schemas before server-side apply" | Agent step F-fleet-3.3; schemas ship with the Operator chart (`design-operator.md` §7.6.2) |
 | "rejects revisions ≤ the last applied" | §5.5 + the Operator webhook's `FleetRevisionRegression`/`FleetRevisionStripped` rules (`design-operator.md` §5.6) |
 
@@ -540,13 +549,13 @@ Annotation lifecycle (worked):
 Platform requirement: "GitOps-delivered renders are cosign-signed by Fleet with a platform key, and Weft Agent verifies the signature before apply."
 
 - **What is signed:** the per-cluster **digest-set** (canonical, GVK+name-sorted — `design-operator.md` §5.5), produced deterministically by the render step. Signature: cosign (key-pair mode — no Fulcio/Rekor dependency, air-gap support), over the digest-set + revision + cluster name.
-- **Key custody:** a platform-owned signing key pair; the private key is volume-mounted into the Fleet controller from a K8s Secret (externalizable to Vault/KMS via External Secrets Operator) — RBAC `secrets: none` preserved (§7.2). The public key is pinned in the agent chart (bundled roots for air-gap support) with dual-key rotation overlap: the agent accepts primary + secondary during a 30-day rotation window; keys are rotated at least annually and on suspected compromise.
-- **Verification (before apply, fail closed):** signature missing/unverifiable ⇒ no apply, `ack reason=rejected:signature`; applied-set ≠ signed digest-set ⇒ no ack + `SyncFailed` surfaced by the workload Operator (`design-operator.md` §5.5.2). Verification precedes schema validation ordering is irrelevant — both must pass (§5.4 rule: all checks gate the apply).
+- **Key custody:** a platform-owned signing key pair; the private key is volume-mounted into the Fleet controller from a K8s Secret (externalizable to Vault/KMS via External Secrets Operator) — RBAC `secrets: none` preserved (§7.2). The public key is mounted `0400` from a Secret named by `signerKeys.secretName` (chart-provisioned Secret material is out-of-band, carried in the air-gap mirror) with dual-key rotation overlap: the agent accepts primary + secondary during a 30-day rotation window; keys are rotated at least annually and on suspected compromise.
+- **Verification (before apply, fail closed):** signature missing/unverifiable ⇒ no apply, `ack reason=rejected:signature`; applied-set ≠ signed digest-set ⇒ no ack + `SyncFailed` surfaced by the workload Operator (`design-operator.md` §5.5.2). Verification precedes schema validation ordering is irrelevant — both must pass (§5.4 rule: all checks gate the apply). The chart value `signerKeys.strict` (agent flag `-strict-signatures`, default `false`) is the strict-always flip of `signature-ref-contract.md` §6: when true, an unpinned agent refuses every delivery instead of observing (pinned agents enforce either way); the private key is never on the agent — only the public key Secret is mounted (`0400`).
 - **Pre-flight binding:** the pre-flight evaluates the same digest-set that is signed and shipped — the decision binds the exact bytes delivered (`design-gate.md` §6.6.1).
 
 ### 7.6 NetworkPolicy (egress-only enforcement)
 
-**Weft Agent (workload cluster)** — the trust-boundary rule made mechanical:
+**Weft Agent (workload cluster)** — the trust-boundary rule made mechanical. The chart renders one NetworkPolicy selecting every pod labeled `app.kubernetes.io/name: <agent name>` — the chart helper's name, default `weftplane-agent`, overridable via `nameOverride` (NOT the Helm release name) — covering the agent Deployment and, when opt-in `rbacSync.enabled=true`, the `rbacSync` companion (§7.3), with `ingress: []` (zero inbound — no ports exist to allow) and destination-pinned egress (shown with the effective rendered shape; `<agent name>` is the release-name-independent helper value):
 
 ```yaml
 apiVersion: networking.k8s.io/v1
@@ -555,19 +564,28 @@ metadata: { name: weftplane-agent, namespace: weftplane-agent }
 spec:
   podSelector: { matchLabels: { app.kubernetes.io/name: weftplane-agent } }
   policyTypes: [Ingress, Egress]
-  ingress: []          # zero inbound — no ports exist to allow
-  egress:              # destination-pinned by default; see allowAnyEgress below
+  ingress: []
+  egress:
     - to: [{ namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: kube-system } } }]
-      ports: [{ protocol: UDP, port: 53 }, { protocol: TCP, port: 53 }]   # DNS (kube-system)
-    - to: [{ ipBlock: { cidr: <apiserver Service/ClusterIP CIDR — chart-computed> } }]
-      ports: [{ protocol: TCP, port: 443 }]                              # kube-apiserver
-    - to: [{ ipBlock: { cidr: <hubEndpoint CIDR — required chart value> } }]
-      ports: [{ protocol: TCP, port: 9443 }]                             # hub
+      ports: [{ protocol: UDP, port: 53 }, { protocol: TCP, port: 53 }]   # DNS (kube-system) — always pinned
+    - to: [{ ipBlock: { cidr: <apiserver CIDR> } }]                       # one rule per resolved CIDR
+      ports: [{ protocol: TCP, port: <networkPolicy.apiserverPort> }]     # 443 explicit, 6443 auto-derived
+    - to: [{ ipBlock: { cidr: <hub CIDR> } }]                             # one rule per resolved CIDR
+      ports: [{ protocol: TCP, port: 9443 }]                             # networkPolicy.hubPort
 ```
 
-**Egress is pinned by default** (`networkPolicy.allowAnyEgress`, chart default `false`); the pinned set is exactly: DNS (kube-system 53), the chart-computed kube-apiserver Service/ClusterIP CIDR on 443, and the `hubEndpoint` CIDR on 9443 (a required chart value — install fails without `hubEndpoint`). `allowAnyEgress: true` swaps the two pinned CIDR rules for the `0.0.0.0/0` form and exists only for exotic networking. No other destination is permitted; the agent has no legitimate need for the Gateway, Registry, or the internet (images are pulled by kubelet, not the agent).
+**Egress is pinned by default** (`networkPolicy.allowAnyEgress`, chart default `false`). The value contract is:
 
-**Fleet controller (management cluster)** — participates in the default-deny `weftplane-system` mesh: egress to the apiserver (443, plus the post-DNAT apiserver pod port 6443 by default via `networkPolicy.apiserverPodPorts`), Postgres (none needed — CRD-only, §4.2), Core 9443 (pre-flight client, §5.9); ingress from Core 9443 (internal API, §5.9) only from `sa/core`-authenticated mTLS peers; NetworkPolicy allows the Core pod selector to Fleet's 9443 and nothing else dials Fleet.
+- **kube-system DNS :53** is always pinned.
+- **kube-apiserver CIDRs:** explicit `networkPolicy.apiserverCidr` / `apiserverCidrs` when set (port defaults to `443`, preserving the in-cluster Service ClusterIP behavior), otherwise `networkPolicy.autoDetect` (default `true`) derives one `/32` (or `/128`) per control-plane node InternalIP (label `node-role.kubernetes.io/control-plane` or legacy `.../master`) and the port defaults to `6443` — the post-DNAT destination the CNI sees. `apiserverPort` overrides either default.
+- **Hub CIDRs:** explicit `networkPolicy.hubCidr` / `hubCidrs` when set, otherwise auto-detection reads the `podCIDR` of the node(s) running Core pods (`app.kubernetes.io/name` `weftplane-core` standalone or `core` umbrella alias) in `hub.namespace`. When no Core pod is found and `hub.endpoint` is explicit (remote hub), auto-detection yields empty and the render fails with the exact values to set — it never silently pins the local pod CIDR.
+- **Empty-string list entries** are ignored; `0.0.0.0/0` / `::/0` is refused unless `networkPolicy.allowAnyEgress: true`.
+- **`hub.endpoint`** is not a required value: empty defaults to `weftplane-core.<hub.namespace>.svc:9443` (same-cluster / T2 dev); a remote hub MUST set it explicitly. It feeds the auto-detection posture above, not the CIDR list directly.
+- **`allowAnyEgress: true` takes precedence over explicit CIDRs:** the apiserver and hub rules collapse to a single `0.0.0.0/0` rule carrying the apiserver and hub ports (the DNS rule stays pinned), so explicit CIDR values are ignored in that mode. It exists only for exotic networking.
+
+No other destination is permitted; the agent has no legitimate need for the Gateway, Registry, or the internet (images are pulled by kubelet, not the agent).
+
+**Fleet controller (management cluster)** — participates in the default-deny `weftplane-system` mesh: egress to the apiserver (443, plus the post-DNAT apiserver pod port 6443 by default via `networkPolicy.apiserverPodPorts`), Postgres (none needed — CRD-only, §4.2), Core 9443 (pre-flight client, §5.9); ingress from Core 9443 (internal API, §5.9) only from `sa/core`-authenticated mTLS peers; NetworkPolicy allows the Core pod selector to Fleet's 9443 and nothing else dials Fleet. Fleet's ops listener `:8081` (`/healthz`, `/readyz`, `/metrics`) is not admitted by the NetworkPolicy (the only ingress rule is Core → 9443), so an in-cluster Prometheus scrape is blocked by default: use `kubectl port-forward` or add an explicit ingress rule for the scraper pod selector. The Service exposes `ops` 8081, but policy still gates pod traffic.
 
 ### 7.7 Supply chain and credential lifecycle
 
@@ -584,7 +602,7 @@ spec:
 | **Revision monotonicity** | Across agent restarts (watermark persistence), hub replica kills (log replay), revision-gap resync, duplicate/reordered delivery (idempotent SSA); the same invariant double-checked at the Operator webhook (fixtures from `design-operator.md` §8). |
 | **Authz drill** | Agent X requests cluster Y state / status ⇒ denied + audited on both ends; `agent/*` identity on a non-hub method refused (identity-class partitioning). |
 | **Chaos** | Disconnect/reconnect storms (kill hub replica mid-push, mid-apply), ring rebalance under load, revoked-mid-stream drill (cut ≤ 60 s, dormant agent), quota exhaustion (backpressure holds, nothing lost). |
-| **Rollout** | Wave gating, canary regression auto-abort, manual abort with/without rollback, joining cluster mid-rollout, controller-restart wave resumption; pre-flight deny blocks shipping with `PreflightDenied(decisionId)` evidence. |
+| **Rollout** | Wave gating, canary regression auto-abort, manual abort with/without rollback, joining cluster mid-rollout, controller-restart wave resumption; pre-flight deny blocks shipping with Event `PreflightBlocked` (`Placed=False`/`PreflightBlocked`) evidence. |
 | **RBAC/Netpol** | kubectl-who-can style assertion of §7.2/§7.3 tables (incl. `secrets: none`); NetworkPolicy e2e (agent cannot reach anything but DNS/apiserver/hub; nothing dials Fleet but Core). |
 | **Performance** | [design-platform.md](https://github.com/weftplane/weftplane/blob/main/docs/design-platform.md) §11 SLO: desired-state propagation p95 < 2 s end-to-end on a 12-agent T0-scaled harness; wave-step completion; log-proxy throughput. |
 
@@ -592,60 +610,84 @@ spec:
 
 ### 9.1 Packaging
 
-- `weftplane-fleet` chart (management cluster): controller Deployment + RBAC (§7.2) + signing-key Secret reference (`secretKeyRef`/volume, never a plaintext value) + NetworkPolicy. Installable only alongside Core (Fleet is meaningless alone; the chart asserts Core connectivity on startup).
-- `weftplane-agent` chart (workload cluster): agent Deployment + ClusterRole + per-namespace pre-created RoleBindings (+ namespace-creation hook, §7.3) + NetworkPolicy (§7.6) + pinned platform CA + cosign public keys (ConfigMap) + CRD schemas for pre-apply validation (consumed from `design-operator.md` §7.6.2 chart artifacts). Chart values: `hubEndpoint`, `clusterName` (or read from the bootstrap Secret), `capabilities[]`, `defenseProbe.enabled` (§5.8), `managedNamespacePrefix: wp-`.
+- `weftplane-fleet` chart (management cluster, version/appVersion 1.0.5): controller Deployment + RBAC (§7.2) + state ConfigMap + signing-key Secret mount (`secretName`/volume `0400`, never a plaintext value or RBAC read) + internal-API TLS Secret (`apiTLS.existingSecret`; required in-cluster, client CA mandatory) + NetworkPolicy. Values include `replicaCount` (1; >1 guarded until leader election exists, §9.2), `leaderElection.enabled: false` (not implemented), `fleetNamespace` (empty ⇒ release namespace; the standalone binary default is `weftplane-system`, matching Core and the umbrella install; umbrella/split-namespace installs outside `weftplane-system` must set Core `core.config.fleetNamespace`/`CORE_FLEET_NAMESPACE` and Fleet `fleet.fleetNamespace` or the umbrella release namespace consistently, with RBAC matching), `coreSelector`, `networkPolicy.coreNamespace`, `networkPolicy.apiserverPodPorts: [6443]`, `extraEnv`, `resources`. Installable only alongside Core (Fleet is meaningless alone; the chart asserts Core connectivity on startup). The ops listener `:8081` serves `/healthz`, `/readyz` and `/metrics` (§9.3).
+- `weftplane-agent` chart (workload cluster, version/appVersion 1.0.5): agent Deployment + ClusterRole + own-namespace Role/RoleBinding + per-namespace pre-created RoleBindings + the opt-in namespace-creation hook companion Deployment/SA/ClusterRole/ClusterRoleBinding (`rbacSync.enabled: false` default; set `true` to enable and acknowledge the cluster-wide `rolebindings create` residual, §7.3) + NetworkPolicy (§7.6) + pinned platform CA + cosign public keys (a **Secret**, mounted `0400`; `signerKeys.secretName` empty = observe mode, §7.5) + credentials PVC (`credentials`, dynamic-provisioner StorageClass required). The chart ships **no CRD schemas**: pre-apply validation schemas come from the Operator chart artifacts (`design-operator.md` §7.6.2), and the `AgentFleet` CRD ships in the Fleet chart (`charts/fleet/crds`), not the agent chart.
 - Images multi-arch, cosign-signed, SBOM-attested; compatibility matrix (Core minor ↔ agent minor, C7 `wefteventversion`) published per release — agents may lag one Core minor (`design-core.md` §9).
 
 Implementation notes: the `AgentFleet` CRD and its types are hand-written and used through a client-go structured client (no controller-runtime); the fleet chart ships the CRD (group `agents.weftplane.io`), and the fleet controller is the sole writer of `AgentFleet.status` — co-install with the Operator chart requires no changes to it. Per-CR readiness rides the existing `StatusReport.conditions` snapshots (§5.3): the agent populates them by list/get on the applied CRs, and the hub maps conditions to wave-gate readiness.
 
-Agent chart values (abridged; the full contract ships with the chart):
+Agent chart values (excerpts; the full contract is `charts/agent/values.yaml` and `charts/agent/README.md`):
 
 ```yaml
 replicaCount: 1
 image: { repository: ghcr.io/weftplane/weftplane-agent, tag: "" }   # "" ⇒ chart appVersion (digest-recorded)
 hub:
-  endpoint: hub.weftplane.example:9443   # TLS-passthrough ingress to Core (design-core.md §3.1)
-  caPin: configMapRef: { name: weftplane-platform-ca, key: ca.crt }
+  namespace: weftplane-system
+  endpoint: ""                           # "" ⇒ weftplane-core.<hub.namespace>.svc:9443 (same-cluster / T2 dev)
+                                         # remote hub MUST set it explicitly (e.g. hub.weftplane.example:9443)
+  ca:                                    # exactly one source mounted: secretRef wins when set
+    configMapRef: { name: weftplane-platform-ca, key: ca.crt }
+    secretRef: { name: "", key: ca.crt }
 cluster:
-  name: ""                               # "" ⇒ read from bootstrap Secret (written by wftctl register)
-  bootstrapSecretRef: { name: weftplane-agent-bootstrap, key: token }
-capabilities: [log-proxy]                # + policy-snapshot, defense-probe (chart-gated, §5.8)
-defenseProbe: { enabled: false }         # workload counterpart of design-core.md §7.9
+  name: ""                               # REQUIRED at render time; must equal the bootstrap token's cluster
+  bootstrapSecretRef: { name: weftplane-bootstrap, key: token }   # written by wftctl cluster register
+credentials:                             # PV backing the issued credential; must survive reschedules
+  storageClass: ""                       # explicit required for helm template; auto-detected live
+  accessModes: [ReadWriteOnce]
+  size: 1Mi
+capabilities: [log-proxy]                # log-proxy, defense-probe, policy-snapshot (proto-frozen hooks)
+defenseProbe: { enabled: false }         # workload counterpart of design-core.md §7.9 (§5.8)
+signerKeys:                              # pinned cosign PUBLIC keys, from a Secret mounted 0400
+  secretName: ""                         # "" = observe mode; set ⇒ fail-closed verification
+  keys: [cosign.pub, cosign.next.pub]
+  strict: false                          # true ⇒ refuse every delivery while no trust root is pinned
+rbacSync:                                # opt-in namespace-creation hook companion (§7.3)
+  enabled: false                         # true explicitly accepts cluster-wide rolebindings create residual
+  interval: 30s
 networkPolicy:
-  # egress pinned by default (§7.6): kube-system DNS :53, apiserver CIDR :443 (chart-computed),
-  # hubEndpoint CIDR :9443 (required — install fails without it)
-  allowAnyEgress: false                  # true ⇒ the two pinned CIDR rules collapse to 0.0.0.0/0 (exotic networking only)
+  autoDetect: true                       # lookup-derived apiserver CIDRs / hub CIDRs / storageClass
+  allowAnyEgress: false                  # true ⇒ apiserver+hub rules collapse to single 0.0.0.0/0 rule
+  apiserverCidr: ""                      # explicit override; empty ⇒ auto-detect
+  apiserverCidrs: []                     # explicit override list; wins over apiserverCidr
+  apiserverPort: 0                       # 0 ⇒ 443 explicit CIDRs, 6443 auto-derived
+  hubCidr: ""                            # explicit override; empty ⇒ Core-pod node podCIDR (same cluster)
+  hubCidrs: []                           # explicit override list
+  hubPort: 9443
 managedNamespacePrefix: wp-
+rolebindingNamespaces: []                # explicit wp-* bindings; merged with auto-detected minus release ns
 resources: { requests: {cpu: 50m, memory: 64Mi}, limits: {cpu: 500m, memory: 256Mi} }
 ```
 
+`helm template` / client dry-run performs no `lookup`: with `autoDetect` on and no explicit values the render fails with a checklist of the exact values to set (`credentials.storageClass` is always required explicitly there).
+
 ### 9.2 High availability
 
-- **Fleet controller:** single active replica: all fleet state is derivable *except* the Core→Fleet registry projection, so the chart renders a state ConfigMap mirroring the registry rows, shipped payloads and per-run acked/conditions snapshots (boot reload; missing/corrupt data boots empty and continues; deletion of the ConfigMap = state reset, re-seed required). The state ConfigMap is namespace-readable and carries NO secrets — AgentFleet values must never hold secret material (`secretKeyRef` indirection is the only secret path, §7.2/§7.7). The chart's render guard fails any `replicaCount > 1` unless `leaderElection.enabled: true` — which is **not implemented** in v1.0.0. Note that a leader lease alone would not complete 2-replica correctness: the blocking gap is the sink — `StatusIngest.Report` lands via the Service on either pod, and a follower's controller holds no runs, so the report is silently dropped. Full 2-replica support requires the lease AND shared state AND a ConfigMap-mediated report replay so the leader observes follower-landed reports. Ship the three together or not at all.
+- **Fleet controller:** single active replica: all fleet state is derivable *except* the Core→Fleet registry projection, so the chart renders a state ConfigMap mirroring the registry rows, shipped payloads and per-run acked/conditions snapshots (boot reload; missing/corrupt data boots empty and continues; deletion of the ConfigMap = state reset, re-seed required). The state ConfigMap is namespace-readable and carries NO secrets — AgentFleet values must never hold secret material (`secretKeyRef` indirection is the only secret path, §7.2/§7.7). The chart's render guard fails any `replicaCount > 1` unless `leaderElection.enabled: true` — which is **not implemented** in v1.0.x (intentional deferral). Note that a leader lease alone would not complete 2-replica correctness: the blocking gap is the sink — `StatusIngest.Report` lands via the Service on either pod, and a follower's controller holds no runs, so the report is silently dropped. Full 2-replica support requires the lease AND shared state AND a ConfigMap-mediated report replay so the leader observes follower-landed reports. Ship the three together or not at all.
 - **Weft Agent:** single replica (its workload cluster's only writer for fleet state). Failure mode: agent down ⇒ deliveries buffer in `events.agent_desired_state` and replay on reconnect (§5.6) — availability of the agent gates *delivery*, never *correctness*; running workloads are unaffected (the platform availability/correctness split). `exec` liveness is telemetry-only: `probeState` always exits 0 — the state name is the signal, and neither Dormant (agent-managed sleep) nor CertExpired (credential lives on the PVC) is restart-recoverable; the streamer's real failure path is process exit, which the kubelet restarts anyway.
 
 ### 9.3 Metrics, probes, SLOs
 
-Fleet controller metrics (specified surface — none of the metrics below is emitted in v1.0.0):
+Fleet controller metrics — **emitted** on the unauthenticated ops listener `:8081/metrics` in Prometheus text exposition format (`internal/fleetctl/metrics.go`; GET/HEAD only, 405 otherwise, `text/plain; version=0.0.4; charset=utf-8`). The internal API on `:9443` stays sa/core-pinned; `/metrics` carries no manifest content, and its labels are limited to fleet identity (`fleet=<namespace>/<name>`), cluster names, wave number and enum-like counters (`state`, `cause`, `reason`). Counters are initialized to zero for the known label values so the series exist before the first event.
 
 | Metric | Meaning |
 |---|---|
-| `fleet_rollout_wave_progress{fleet,wave}` | clusters Ready / targeted in current wave |
-| `fleet_revision_lag{cluster}` | hub `last_acked_revision` vs current assigned revision (delivery lag) |
-| `fleet_preflight_denied_total` | pre-flight denials (should be nonzero only under real policy hits) |
-| `fleet_aborts_total{cause}` | `manual` \| `regression` |
-| `fleet_placement_failed_total{reason}` | e.g. `RenderBudgetExceeded` |
+| `fleet_rollout_wave_progress{fleet,wave,state}` | gauge; clusters in the current wave: `state="ready"` (sustained-Ready, two consecutive heartbeats) vs `state="targeted"`. `wave` is the 1-based current wave; a completed rollout reports its final wave, a halted rollout reports zero Ready. |
+| `fleet_revision_lag{fleet,cluster}` | gauge; hub-assigned (shipped) revision minus the cluster's last acked revision (clamped at 0; 0 when never shipped). |
+| `fleet_policy_enforced{fleet,cluster}` | gauge; per-cluster defense-probe result relayed from the `PolicyEnforced` status condition: 1 = True, 0 = False/Unknown. Absent when the probe is not enabled/configured. |
+| `fleet_preflight_denied_total` | counter; pre-flight denial episodes on new-payload shipments — counted once per distinct (cluster, reason) block, so retries of the same block do not inflate it and only a changed reason re-arms (should be nonzero only under real policy hits). A deny ships nothing and emits Event `PreflightBlocked`. |
+| `fleet_aborts_total{cause}` | counter; `manual` (the `fleet-abort` annotation path) \| `regression` (tracker auto-abort on SyncFailed/Ready=False after Ready=True). |
+| `fleet_placement_failed_total{reason}` | counter; `RenderBudgetExceeded` when `placement.Compose` exceeds the 1 MiB render budget, otherwise `ComposeFailed`; each failure also emits Event `PlacementFailed` naming cluster, revision and reason. |
 
-Agent (pushed via heartbeat, exposed by Core as `core_agent_*`): `core_agent_connected`, `core_agent_apply_duration_seconds`, `core_agent_apply_failures_total{reason}` (incl. `rejected:signature`, `rejected:stale_revision`), `core_agent_reconnects_total`, `core_agent_cert_expires_in_seconds`, `core_agent_log_denied_total`, and the enforcement-probe gauge `core_agent_policy_enforced{cluster}` (per-cluster counterpart of `design-core.md` §7.9's `core_policy_admission_present`).
+Agent metrics — **limitation:** the heartbeat wire frame is frozen by C7 (Core's contract pin: `Heartbeat` fields are exactly `state=1`, `cert_expires_in=2`; `agent_version` is `StatusReport` field 3, not a Heartbeat field), so agent-side counters are not pushed as a metrics map in v1.0.x. The status frames carry `agent_version`, `applied_fleet_revision`, per-CR `conditions` snapshots, `capabilities_healthy` and the `PolicyEnforced` condition; Core can derive connected/cert-expiry signals from the heartbeat and version from the status frame, and Fleet exposes the enforcement-probe gauge as `fleet_policy_enforced` (above). The specified agent metric names (`core_agent_connected`, `core_agent_apply_duration_seconds`, `core_agent_apply_failures_total{reason}`, `core_agent_reconnects_total`, `core_agent_cert_expires_in_seconds`, `core_agent_log_denied_total`, `core_agent_policy_enforced{cluster}` — the last being Core's counterpart of `design-core.md` §7.9's `core_policy_admission_present`) require an additive C7 heartbeat metrics extension coordinated with Core (proto change) and are not emitted by this repo's agent today. The agent stays zero-inbound (no local metrics port, decision log §12).
 
-Probes: agent uses exec probes only (§3.4.6); Fleet uses standard HTTP `/healthz` `/readyz`. **SLOs ([design-platform.md](https://github.com/weftplane/weftplane/blob/main/docs/design-platform.md) §11):** control-stream desired-state propagation p95 < 2 s end-to-end (CR/AgentFleet write → applied+acked in the workload cluster); abort propagation < 5 s from decision to last GOAWAY/revision.
+Probes: agent uses exec probes only (§3.4.6); Fleet uses standard HTTP `/healthz` `/readyz` on the ops listener (`:8081`). **SLOs ([design-platform.md](https://github.com/weftplane/weftplane/blob/main/docs/design-platform.md) §11):** control-stream desired-state propagation p95 < 2 s end-to-end (CR/AgentFleet write → applied+acked in the workload cluster); abort propagation < 5 s from decision to last GOAWAY/revision.
 
 ### 9.4 Upgrade, downgrade, agent lifecycle
 
 - **Fleet upgrades:** normal Helm upgrade; CRD-state-only (§4.2) means no data migration; downgrades allowed within the v1alpha1 compatibility rules.
 - **Agent upgrades (Weft Agent lifecycle is Fleet's per [design-platform.md](https://github.com/weftplane/weftplane/blob/main/docs/design-platform.md)):** the agent chart is upgraded in the workload cluster by the cluster admin (Helm/GitOps) — the agent does **not** self-upgrade (§11). Fleet enforces the *compatibility floor*: agents report `agentVersion` at connect; an agent older than the published floor receives a GOAWAY with reason `upgrade-required` and a clear error (its last verified state keeps running). Version drift per cluster is surfaced via `io.weftplane.agent.status` and the compatibility matrix.
 - **Offboarding:** cluster delete/retire (Core) ⇒ revocation (§5.10) + Fleet removes the placement entry and flags in-flight rollouts (F-fleet-6); agent chart uninstall is the cluster admin's final step.
-- **Air-gap:** agent chart + CRD schemas + pinned keys ship in the mirror; no Fulcio/Rekor network calls (key-pair cosign, §7.5); the hub endpoint is the in-cluster/intranet Core.
+- **Air-gap:** the fleet chart, the agent chart, the Operator chart's CRD schemas (`design-operator.md` §7.6.2 — the agent chart itself carries no CRD schemas, §9.1) and the pinned keys ship in the mirror; no Fulcio/Rekor network calls (key-pair cosign, §7.5); the hub endpoint is the in-cluster/intranet Core.
 
 ## 10. Risks
 
@@ -656,19 +698,25 @@ Probes: agent uses exec probes only (§3.4.6); Fleet uses standard HTTP `/health
 | RF-3 | Agent SA scope drift (a render demands a verb the agent lacks) | Silent apply failures | Renders constrained by `design-operator.md` §7.6; apply failures surface as `SyncFailed` with the missing verb; RBAC assertion tests in CI |
 | RF-4 | Signing-key compromise or misuse | Fleet becomes a malicious deploy channel | Key volume-mounted, rotation + dual-key overlap; pre-flight sequencing (deny-ship) adds a second independent gate; compromise runbook (rotate + re-sign + fleet resync) |
 | RF-5 | Wave flapping (Ready oscillation) thrashes abort/revert | Rollout storms | Regression gate uses sustained-Ready (two consecutive heartbeats) before advancing; abort window hysteresis; per-cluster revision dedup |
-| RF-6 | GitOps delivery mode (b) leaves a verification residual (no in-cluster verifier) | Unsigned apply possible in mode (b) | Documented residual (§11); mode (b) is not in v1.0.0 |
+| RF-6 | GitOps delivery mode (b) leaves a verification residual (no in-cluster verifier) | Unsigned apply possible in mode (b) | Documented residual (§11); mode (b) is not in v1.0.x |
+| RF-7 | Fleet RBAC `patch` on `agentfleets` is resource-scoped, not field-scoped | A compromised Fleet SA could mutate other AgentFleet metadata or `spec` (including `weftplane.io/workspace`, `weftplane.io/release-namespace`, or `releaseRef`); Core trusts the annotation as sole ownership authority | Fleet code patches only `weftplane.io/workspace` via key-scoped merge patch (§3.2 rule 6, tested); add an admission policy pinning writer/field ownership if the residual matters, or a future field-scoped write path (§7.2) |
+| RF-8 | Non-NotFound source-release read errors (e.g. 5xx, 403, timeout) leave the mirrored `weftplane.io/workspace` annotation untouched | Ownership could linger after release revocation while reads keep failing (revocation lag) | Deliberate availability tradeoff to avoid deleting ownership on non-NotFound API errors; empty `releaseRef.name`, an invalid `weftplane.io/release-namespace` annotation, and NotFound remove ownership immediately (fail closed); a later successful reconcile read clears the marker. Removing on all read errors is the strict fail-closed alternative (§3.2 rule 6) |
+| RF-9 | Cross-namespace source pointer and cluster-wide read ClusterRole | `weftplane.io/release-namespace` is an untrusted AgentFleet annotation; a compromised/miswritten pointer could target another namespace's `AgentRelease`, and Fleet's ClusterRole can read source CRs cluster-wide | Annotation is validated as a DNS-1123 label and resolved fail-closed (invalid = marker removed + reconcile error, no fallback; §3.2 rule 6, tested); source ClusterRole is read-only `get`-only (no writes, no secrets; §7.2); ownership stays Core-enforced from the copied `weftplane.io/workspace` marker; pin AgentFleet annotation writers with admission policy. Related residual: RF-7 (AgentFleet patch scope) and RF-8 (revocation lag on read errors) |
+| RF-10 | Opt-in namespace-creation hook companion (`rbacSync`) holds cluster-wide `rolebindings create` when enabled | A compromised companion SA can create arbitrary RoleBindings (escalation path); Kubernetes RBAC cannot constrain `create` by `resourceName` or `roleRef` | `rbacSync.enabled` defaults to `false`; the default path pre-creates static `rolebindingNamespaces` bindings and the agent holds no RoleBinding writer. Enabling the hook is an explicit opt-in acknowledging the residual; its `get` is pinned to `resourceNames: [<agent name>]`, `namespaces` is `list`-only, and the process writes only the fixed binding shape (§7.3, §9.1) |
 
 ## 11. Open questions
 
-| # | Question | Owner | Target |
+Status of each deferred capability is explicit: **implemented** items are marked so; the rest are intentional deferrals with no code in v1.0.x.
+
+| # | Question | Owner | Target / status |
 |---|---|---|---|
-| 1 | Per-cluster defense-in-depth Gate profile: distribution mechanics for the policy snapshot inside the workload cluster (who materializes it where) and the audit-forwarding append format. C7 message contracts are frozen in §5.8; the profile semantics are Gate's (`design-gate.md`). | Fleet + Gate | with the Gate profile |
-| 2 | GitOps delivery mode (b) blocking-enforcement residual: with no verifier in-cluster (no agent apply, no per-cluster Gate), a synced-but-unsigned apply is detection-only today. Options: require the per-cluster Gate for mode (b), or a minimal agent-hosted loopback verifying webhook. | Fleet + Gate | when mode (b) ships |
-| 3 | Agent self-upgrade over the control stream (pull new chart/image via the hub, apply with a self-transition) — removes the manual chart-upgrade step. | Fleet | future release |
-| 4 | `wftctl fleet abort/rollback` CLI surface: exact verbs, output contract, and whether abort is a Core REST verb (`/v1/fleets/{name}:abort`) or a CR patch from CLI-side GitOps. (The abort annotation mechanism is pinned in §3.3; the bootstrap Secret name `weftplane-bootstrap` + `--secret-name` override is pinned in §3.4.) | CLI + Fleet | coordinated with the CLI |
-| 5 | Fleet sharding for > ~200 clusters (status size, wave fan-out, hub connection counts per Core replica). | Fleet + Core | future release |
-| 6 | Lens error-rate abort signal (the platform requirement: "abort on Ready-condition regression **or Lens error-rate signal**") — v1.0.0 aborts on Ready only; wiring a Lens metric into the wave gate needs a Lens query hook. | Fleet + Lens | future release |
-| 7 | Placement for heterogeneous clusters (arch/GPU/region constraints as selector dimensions beyond free-form labels) — is a typed constraint schema needed? | Fleet | future release |
+| 1 | Per-cluster defense-in-depth Gate profile: distribution mechanics for the policy snapshot inside the workload cluster (who materializes it where) and the audit-forwarding append format. C7 message contracts are frozen in §5.8; the profile semantics are Gate's (`design-gate.md`). **Deferred:** the C7 frames (`policy_snapshot`, `audit_forward`) exist in the proto, but the agent default-ignores them and performs no bundle verification/forwarding; only the read-only `defenseProbe` presence check ships (§5.8). | Fleet + Gate | with the Gate profile |
+| 2 | GitOps delivery mode (b) blocking-enforcement residual: with no verifier in-cluster (no agent apply, no per-cluster Gate), a synced-but-unsigned apply is detection-only today. Options: require the per-cluster Gate for mode (b), or a minimal agent-hosted loopback verifying webhook. **Deferred:** mode (b) is not shipped; C7/agent delivery (mode a) is the only delivery path (RF-6). | Fleet + Gate | when mode (b) ships |
+| 3 | Agent self-upgrade over the control stream (pull new chart/image via the hub, apply with a self-transition) — removes the manual chart-upgrade step. **Deferred:** the agent is upgraded only by Helm/GitOps from the workload cluster (§9.4); no self-upgrade code exists. | Fleet | future release |
+| 4 | `wftctl fleet abort/rollback` CLI surface: exact verbs, output contract, and whether abort is a Core REST verb (`/v1/fleets/{name}:abort`) or a CR patch from CLI-side GitOps. (The abort annotation mechanism is pinned in §3.3; the bootstrap Secret name `weftplane-bootstrap` + `--secret-name` override is pinned in §3.4.) **Deferred:** Fleet honors the `agents.weftplane.io/fleet-abort` annotation and counts the abort as `fleet_aborts_total{cause="manual"}` (§9.3); the CLI verb surface is blocked on Core's abort-endpoint contract choice (REST verb vs CR patch) and is owned by the CLI repo, not implemented here. | CLI + Fleet | coordinated with the CLI |
+| 5 | Fleet sharding for > ~200 clusters (status size, wave fan-out, hub connection counts per Core replica). **Deferred:** single controller/one fleet state per AgentFleet; no sharding code; `AgentFleet.status.perCluster` remains a single status object (RF-2). | Fleet + Core | future release |
+| 6 | Lens error-rate abort signal (the platform requirement: "abort on Ready-condition regression **or Lens error-rate signal**") — v1.0.x aborts on Ready/SyncFailed regression only; wiring a Lens metric into the wave gate needs a Lens query hook. **Deferred:** the only abort causes are `manual` and `regression` (§9.3). | Fleet + Lens | future release |
+| 7 | Placement for heterogeneous clusters (arch/GPU/region constraints as selector dimensions beyond free-form labels) — is a typed constraint schema needed? **Deferred:** placement selects on free-form labels + per-cluster overrides only; no typed constraint schema exists. | Fleet | future release |
 
 ## 12. Decision log
 
@@ -683,7 +731,10 @@ Probes: agent uses exec probes only (§3.4.6); Fleet uses standard HTTP `/health
 | **Zero-inbound agent:** no containerPorts, no Service; exec probes; self-metrics pushed on the stream | Mechanizes the trust-boundary rule ([design-platform.md](https://github.com/weftplane/weftplane/blob/main/docs/design-platform.md) §4) instead of stating it; smallest possible workload-cluster footprint | Localhost metrics port (rejected: still an inbound listener, contradicts G-F6) |
 | **Abort semantics:** manual (annotation-driven) + automatic (Ready-regression); both produce **new** revisions; auto-abort default-on with sustained-Ready hysteresis | The platform rollback rule (new revision, never in-place) + the abort requirement; CRD-only state (§4.2) derivable after crashes | In-place revert (rejected); opt-in auto-abort (rejected: regression-abort is the expected behavior) |
 | **Agent credentials on C7:** 30-day certs renewed over the stream with 24 h dual-cert overlap; bootstrap token single-use/burned; revocation cut ≤ 60 s | Credential-lifecycle requirement verbatim; overlap prevents bricking on a lost renewal frame | Shorter cert TTL (rejected: renewal churn for no gain); agent-pushed CSRs only (rejected: hub-side issuance is simpler) |
-| **No OCM/Sveltos/Rancher in v1.0.0:** C7 + agent is the delivery mechanism; external fleet managers may integrate later as delivery adapters | OCM/Sveltos add their own controllers and trust assumptions; C7 is small enough to own end-to-end; keeps the egress-only guarantee enforceable in one place | OCM placement driver (deferred); Sveltos (same) |
+| **No OCM/Sveltos/Rancher in v1.0.x:** C7 + agent is the delivery mechanism; external fleet managers may integrate later as delivery adapters | OCM/Sveltos add their own controllers and trust assumptions; C7 is small enough to own end-to-end; keeps the egress-only guarantee enforceable in one place | OCM placement driver (deferred); Sveltos (same) |
 | **CRD-only Fleet state** (no `fleet` Postgres schema): placement/rollout/bookkeeping in `AgentFleet.status` + deterministic re-render | The platform store table is untouched; crash-safe by re-derivation; one less store | `fleet` schema (rejected: schema amendment + DB role for marginal benefit at this scale) |
 | **Status fan-in via Core→Fleet `StatusIngest`**; Fleet is the sole writer of `AgentFleet.status`; Core never writes it | Exactly-one-writer discipline; the Fleet-never-calls-Core direction is preserved | Core writes AgentFleet.status (rejected: two writers) |
-| **StatusIngest trust boundary:** agent-reported `StatusReport` contents are untrusted input steering only gated hub-side decisions (Tracker.Observe, wave gate, auto-abort); a CR write can force revert/accelerate wave — bounded by hub-signed revert (payloads come from the store's previously-published revisions, revision-monotonic); authenticated writer identity on this surface is follow-up hardening (mTLS) | A malicious/broken agent or CR write must not be able to inject arbitrary revert payloads — reverts replay store history, never report content; auto-abort stays possible without trusting the reporter | Trust report content outright (rejected: contradicts the zero-trust relay model); gate auto-abort on something other than reports (rejected: regression-abort from reported Ready is required); authenticated-writer mTLS earlier (rejected: deferred by explicit decision) |
+| **StatusIngest trust boundary:** agent-reported `StatusReport` contents are untrusted input steering only gated hub-side decisions (Tracker.Observe, wave gate, auto-abort); a CR write can force revert/accelerate wave — bounded by hub-signed revert (payloads come from the store's previously-published revisions, revision-monotonic). The transport is mTLS and the peer is pinned to `sa/core` (`server.RequireCoreCaller`, §5.9), so only Core can call StatusIngest; **per-agent writer identity/attribution past the relaying Core identity is deferred hardening** (Core relays agent frames; the report envelope carries no independent agent signature checked by Fleet) | A malicious/broken agent or CR write must not be able to inject arbitrary revert payloads — reverts replay store history, never report content; auto-abort stays possible without trusting the reporter; the sa/core peer pin closes the unauthenticated-management-plane hole and only per-agent attribution past the relay remains | Trust report content outright (rejected: contradicts the zero-trust relay model); gate auto-abort on something other than reports (rejected: regression-abort from reported Ready is required); per-agent StatusIngest mTLS earlier (rejected: deferred by explicit decision; transport mTLS + sa/core pin is in place) |
+| **Namespace-creation hook via an opt-in separate companion SA (`rbac-sync`)** rather than granting the agent SA `rolebindings create` | Kubernetes RBAC cannot constrain `create` by `resourceName` or constrain the `roleRef` of the created binding, so any binding-writer can bind any ClusterRole; isolating the capability in a companion Deployment keeps the agent SA free of RoleBinding writes, but the companion SA's cluster-wide `rolebindings create` is itself an escalation path if compromised (the process only writes the fixed binding shape, but RBAC cannot confine create). Because that residual is inherent, the hook is **opt-in (`rbacSync.enabled: false` default)**: enabling it explicitly acknowledges the risk, while the default path pre-creates static `rolebindingNamespaces` bindings with no binding writer (§7.3, RF-10) | Agent SA writes RoleBindings (rejected: S-fleet-2.2 escalation surface); hook enabled by default (rejected: cluster-wide RoleBinding creator granted without explicit operator opt-in); no hook/static-only (kept as default path: namespaces created after install need editing `rolebindingNamespaces` unless the hook is opted in); user-supplied controller (rejected: extra install dependency) |
+| **Fleet metrics on the ops listener `:8081/metrics`** (hand-rolled Prometheus text exposition, no new dependency) rather than a pinned API or agent metrics port | `/metrics` is scrapeable without breaching the sa/core internal-API pin; no manifest content is exposed (labels carry only fleet namespace/name and cluster names); the agent stays zero-inbound (§9.3). Fleet NetworkPolicy admits only Core → 9443, so scraping `:8081` requires `kubectl port-forward` or an explicit ingress rule. Agent-side `core_agent_*` counters need an additive C7 heartbeat field coordinated with Core | Metrics on `:9443` (rejected: would expose it past the sa/core pin or complicate the pin); agent localhost metrics port (rejected: contradicts G-F6); Prometheus client dependency (rejected: surface is six metrics) |
+| **Defense probe reported as a `PolicyEnforced` status condition** (set-level, no object ref) and relayed as `fleet_policy_enforced{fleet,cluster}` | Uses the existing `StatusReport.conditions` relay with no C7 change; the probe stays read-only and chart-gated (`defenseProbe.enabled` grants the VWC `get` rule); policy-snapshot/audit-forward frames remain unimplemented pending the Gate profile (§5.8, §11) | New C7 message (rejected: frozen contract, condition relay already exists); a new Heartbeat field (rejected: frozen by the Core contract pin) |

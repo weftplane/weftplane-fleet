@@ -25,14 +25,22 @@ spec:
       serviceAccountName: {{ include "weftplane-fleet.name" . }}
       # fsGroup pairs with the secret defaultModes below: the container runs
       # nonroot (65532) and the kubelet adds group-read to 0400 secret files.
+      {{- with .Values.podSecurityContext }}
       securityContext:
-        fsGroup: 65532
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
       containers:
         - name: fleet
           image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default (printf "v%s" .Chart.AppVersion) }}"
           imagePullPolicy: {{ .Values.image.pullPolicy }}
+          {{- with .Values.securityContext }}
+          securityContext:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
           # AgentFleet is namespaced: the watch scope is the release
           # namespace (the RBAC Role's ns) unless fleetNamespace overrides.
+          # Passed explicitly so the binary's standalone weftplane-system
+          # default never diverges from the chart's release-namespace scope.
           args:
             - -fleet-namespace
             - {{ .Values.fleetNamespace | default .Release.Namespace | quote }}

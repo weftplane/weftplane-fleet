@@ -8,12 +8,17 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
+	"flag"
 	"math/big"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/weftplane/weftplane-fleet/internal/fleetctl"
 )
 
 // The dev allow is gated on the EXACT value "1": absent or any other value
@@ -137,5 +142,41 @@ func TestInternalTLSFromEnv(t *testing.T) {
 	}
 	if cfg.ClientAuth != tls.RequireAndVerifyClientCert || cfg.ClientCAs == nil {
 		t.Fatalf("client CA must force RequireAndVerifyClientCert, got %v", cfg.ClientAuth)
+	}
+}
+
+func TestOpsHandlerExposesMetrics(t *testing.T) {
+	h := opsHandler(fleetctl.NewMetrics())
+	for _, path := range []string{"/healthz", "/readyz"} {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s = %d, want 200", path, rec.Code)
+		}
+	}
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /metrics = %d, want 200", rec.Code)
+	}
+	body := rec.Body.String()
+	for _, want := range []string{"# TYPE fleet_aborts_total counter", "fleet_preflight_denied_total 0"} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("/metrics missing %q:\n%s", want, body)
+		}
+	}
+}
+
+// The standalone binary default must match Core's fleetNamespaceOrDefault
+// and the umbrella install namespace; the chart overrides the flag with its
+// release namespace (or fleetNamespace when set).
+func TestFleetNamespaceFlagDefault(t *testing.T) {
+	fs := flag.NewFlagSet("fleet", flag.ContinueOnError)
+	ns := fleetNamespaceFlag(fs)
+	if err := fs.Parse(nil); err != nil {
+		t.Fatal(err)
+	}
+	if *ns != "weftplane-system" {
+		t.Fatalf("-fleet-namespace default = %q, want weftplane-system", *ns)
 	}
 }

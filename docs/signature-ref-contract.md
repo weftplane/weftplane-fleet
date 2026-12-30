@@ -117,12 +117,12 @@ over the set — keyed by DesiredState.signature_ref"). The verifier:
   guard as the C7 proto vendoring: a byte-identical copy cannot drift from
   the live-proven implementation. Keyring mode ONLY: no Rekor/tlog, no
   network (air-gap, zero Fulcio/Rekor dependency).
-- Trust root: public key pinned in the AGENT chart (0400 Secret/ConfigMap
-  template) — travels with the chart, never hub-delivered (the hub channel
-  is the attack surface; same posture as the pinned platform CA). Dual-key
-  rotation: the chart carries `{current, next}`; fleet signs with current
-  during the 30-day overlap; the verifier accepts either (design-fleet.md
-  §7.5).
+- Trust root: public key pinned in the AGENT chart, mounted `0400` from
+  Secret `signerKeys.secretName` — provisioned alongside the chart, never
+  hub-delivered (the hub channel is the attack surface; same posture as the
+  pinned platform CA). Dual-key rotation: the Secret carries `{current, next}`;
+  fleet signs with current during the 30-day overlap; the verifier accepts
+  either (design-fleet.md §7.5).
 - Verify pre-apply at the named extension point; memoize per
   (cluster, revision, digestSet-hash) so hub redeliveries and the
   pre/post-apply double-call hit the cache. ed25519 verify is ~50-100µs;
@@ -145,7 +145,12 @@ over the set — keyed by DesiredState.signature_ref"). The verifier:
   applies normally). No core change ships for this contract.
 - No trust root pinned (bare dev/laptop): today's behavior plus a loud
   WARN on every signature-bearing delivery (enforce-when-pinned;
-  strict-always is a later values flip, not a code fork).
+  strict-always is a values flip, not a code fork). The flip exists in
+  v1.0.x: chart value `signerKeys.strict: true` (agent flag
+  `-strict-signatures`) refuses every delivery while no trust root is
+  pinned — nothing can verify without one — and returns the normal
+  `rejected:signature` outcome. Pinned agents always enforce regardless of
+  the flag; the default (`false`) preserves observe mode.
 
 ## 7. Verification matrix
 

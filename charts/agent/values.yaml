@@ -57,7 +57,28 @@ credentials:
 
 capabilities: [log-proxy]
 defenseProbe:
-  enabled: false     # gates the webhook-config read rule
+  enabled: false     # gates the webhook-config read rule; also declares the defense-probe capability
+
+# Namespace-creation hook (§7.3), OPT-IN (disabled by default): a companion
+# Deployment reconciles the fixed agent RoleBinding into every wp-* namespace,
+# including namespaces created after install. It runs under its own
+# ServiceAccount (<name>-rbac-sync); the agent SA itself never writes
+# RoleBindings (S-fleet-2.2). Kubernetes RBAC cannot constrain create by
+# resourceName or roleRef, so enabling this hook grants the companion SA
+# cluster-wide rolebindings create and lets it create ARBITRARY RoleBindings
+# (privilege-escalation path if compromised); the process writes only the
+# fixed binding shape and its get is pinned to that binding name. The default
+# path is the chart's static rolebindingNamespaces list, under which the agent
+# holds no RoleBinding writer (namespaces created later need no hook unless
+# you opt in). Setting rbacSync.enabled=true explicitly acknowledges the
+# cluster-wide rolebindings create residual; for least privilege also set
+# networkPolicy.autoDetect=false and an explicit rolebindingNamespaces list.
+rbacSync:
+  enabled: false
+  interval: 30s
+  resources:
+    requests: { cpu: 10m, memory: 32Mi }
+    limits: { cpu: 100m, memory: 64Mi }
 
 # Trust root: pinned cosign PUBLIC keys the agent
 # verifies deliveries against. Dual-key rotation overlap — the secret
@@ -71,6 +92,11 @@ signerKeys:
   secretName: ""
   mountPath: /var/run/weftplane/signer
   keys: [cosign.pub, cosign.next.pub]
+  # strict-always values flip (signature-ref-contract §6): false = observe
+  # mode when secretName is empty (WARN and pass). true = refuse every
+  # delivery while no trust root is pinned (nothing can verify without one);
+  # pinned agents always enforce regardless.
+  strict: false
 
 networkPolicy:
   # Derive missing values from the live cluster with Helm `lookup`:
@@ -115,7 +141,7 @@ managedNamespacePrefix: wp-
 #
 # RBAC SCOPE: with autoDetect=true (default) the chart binds the agent
 # ClusterRole in EVERY namespace matching managedNamespacePrefix — broad by
-# design for a zero-manual install. Least privilege: set
+# design for a low-friction install. Least privilege: set
 # networkPolicy.autoDetect=false and list exactly the target namespaces here.
 rolebindingNamespaces: []
 

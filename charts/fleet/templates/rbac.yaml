@@ -1,6 +1,7 @@
 # §7.2 exact verb table for sa/fleet. Secrets: NONE — the signing key is
 # volume-mounted (§7.7); no code path reads Secret objects via the API.
-# No cluster-scoped verbs.
+# Namespaced Role: AgentFleet, status, events, leases, and the pinned state
+# ConfigMap in the Fleet release namespace.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
@@ -11,19 +12,10 @@ metadata:
 rules:
   - apiGroups: [agents.weftplane.io]
     resources: [agentfleets]
-    verbs: [get, list, watch]
+    verbs: [get, list, watch, patch]
   - apiGroups: [agents.weftplane.io]
     resources: [agentfleets/status]
     verbs: [update, patch]
-  - apiGroups: [agents.weftplane.io]
-    resources: [agentreleases]
-    verbs: [get, list, watch]
-  - apiGroups: [agents.weftplane.io]
-    resources: [agentreleases/status]
-    verbs: [update, patch]
-  - apiGroups: [agents.weftplane.io]
-    resources: [agentdefinitions, mpcartifacts, agentskills, agentprompts]
-    verbs: [get, list, watch]
   - apiGroups: [events.k8s.io]
     resources: [events]
     verbs: [create, patch, update]
@@ -51,4 +43,37 @@ subjects:
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: Role
+  name: {{ include "weftplane-fleet.name" . }}
+---
+# Cross-namespace source reads: Core creates AgentReleases in project
+# namespaces (wp-*) after install, so Fleet needs read-only (get-only)
+# cluster-wide access to resolve AgentFleets that carry
+# weftplane.io/release-namespace. No writes and no secrets.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ include "weftplane-fleet.name" . }}
+  labels:
+    {{- include "weftplane-fleet.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [agents.weftplane.io]
+    resources: [agentreleases]
+    verbs: [get]
+  - apiGroups: [agents.weftplane.io]
+    resources: [agentdefinitions, mcpartifacts, agentskills, agentprompts]
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ include "weftplane-fleet.name" . }}
+  labels:
+    {{- include "weftplane-fleet.labels" . | nindent 4 }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "weftplane-fleet.name" . }}
+    namespace: {{ .Release.Namespace }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
   name: {{ include "weftplane-fleet.name" . }}

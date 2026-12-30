@@ -8,6 +8,9 @@
 package placement
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"sort"
 	"sync"
@@ -207,6 +210,59 @@ func Resolve(in Input, snapshot []Entry) []Target {
 	}
 	sort.Slice(targets, func(i, j int) bool { return targets[i].Cluster < targets[j].Cluster })
 	return targets
+}
+
+// RefreshTargets recomputes each existing target's merged values from the
+// refreshed source and overrides while preserving target membership and order
+// (the rollout tracker's waves are keyed to that membership).
+func RefreshTargets(targets []Target, src Source, overrides []Override) []Target {
+	out := make([]Target, len(targets))
+	for i, t := range targets {
+		ov, _ := overrideFor(overrides, t.Cluster)
+		out[i] = Target{Cluster: t.Cluster, Values: mergeValues(src.Values, ov)}
+	}
+	return out
+}
+
+// SourceFingerprint is the deterministic reship trigger input: source identity,
+// runtime, values, and the sanitized source CR set including referents.
+func SourceFingerprint(src Source, srcSet render.Set) (string, error) {
+	crs := make([]string, 0, len(srcSet))
+	for _, cr := range srcSet {
+		cp := copyCR(cr)
+		stripServerFields(cp)
+		b, err := cp.CanonicalYAML()
+		if err != nil {
+			return "", fmt.Errorf("source fingerprint: %w", err)
+		}
+		crs = append(crs, string(b))
+	}
+	sort.Strings(crs)
+	values := src.Values
+	if values == nil {
+		values = map[string]any{}
+	}
+	payload := struct {
+		Namespace string         `json:"namespace"`
+		Name      string         `json:"name"`
+		Digest    string         `json:"digest"`
+		Runtime   string         `json:"runtime"`
+		Values    map[string]any `json:"values"`
+		CRs       []string       `json:"crs"`
+	}{
+		Namespace: src.Namespace,
+		Name:      src.Name,
+		Digest:    src.Digest,
+		Runtime:   src.Runtime,
+		Values:    values,
+		CRs:       crs,
+	}
+	b, err := json.Marshal(payload)
+	if err != nil {
+		return "", fmt.Errorf("source fingerprint: %w", err)
+	}
+	sum := sha256.Sum256(b)
+	return "sha256:" + hex.EncodeToString(sum[:]), nil
 }
 
 func overrideFor(overrides []Override, cluster string) (map[string]any, bool) {

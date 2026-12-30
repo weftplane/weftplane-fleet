@@ -57,10 +57,13 @@ type Streamer struct {
 	// deviationProbe reports the last dial's trust deviation ("" = preferred
 	// bundle used); nil when the dialer does not track it (tests).
 	deviationProbe func() string
-	now            func() time.Time
-	state          *State
-	stateName      string
-	chunks         *ChunkAssembler
+	// defenseProbe reports enforcement presence (§5.8) as a status
+	// condition; nil unless the defense profile is enabled. Set before Run.
+	defenseProbe PolicyProbe
+	now          func() time.Time
+	state        *State
+	stateName    string
+	chunks       *ChunkAssembler
 
 	// applied mirror under mu: s.state is written by the receive goroutine
 	// without a lock; the heartbeat ticker's status reports read this copy.
@@ -117,6 +120,10 @@ func (s *Streamer) State() string {
 // before Run. The Streamer emits one Violation condition per connection that
 // did not dial on the preferred bundle, but never persists the switch.
 func (s *Streamer) SetDeviationProbe(p func() string) { s.deviationProbe = p }
+
+// SetDefenseProbe wires the enforcement-presence probe (§5.8); call once
+// before Run. Nil leaves the probe disabled (no PolicyEnforced condition).
+func (s *Streamer) SetDefenseProbe(p PolicyProbe) { s.defenseProbe = p }
 
 func (s *Streamer) setState(name string) {
 	s.mu.Lock()
@@ -342,11 +349,13 @@ func (s *Streamer) sendStatus(ctx context.Context, conn HubConn) error {
 	rev := s.appliedRev
 	set := s.appliedSet
 	s.mu.Unlock()
+	conds, probeOK := s.statusConditions(ctx, rev, set)
 	return s.send(conn, envelope.TypeAgentStatus, "", &controlstreamv1.StreamFrame{
 		Payload: &controlstreamv1.StreamFrame_Status{Status: &controlstreamv1.StatusReport{
 			AppliedFleetRevision: rev,
 			AgentVersion:         s.cfg.AgentVersion,
-			Conditions:           s.statusConditions(ctx, rev, set),
+			Conditions:           conds,
+			CapabilitiesHealthy:  s.healthyCapabilities(probeOK),
 		}},
 	})
 }
@@ -354,21 +363,49 @@ func (s *Streamer) sendStatus(ctx context.Context, conn HubConn) error {
 // statusConditions builds the conditions payload for a report about the
 // applied revision: the set-level Verified attestation (state advances only
 // through S2.2-verified applies) plus the per-CR Ready relay when the
-// applier implements ConditionCollector. Empty until anything is applied.
-func (s *Streamer) statusConditions(ctx context.Context, rev uint64, set []string) []*controlstreamv1.ConditionSnapshot {
-	if rev == 0 {
-		return nil
+// applier implements ConditionCollector. The defense probe, when enabled,
+// reports presence/absence on every report including rev 0. probeOK is true
+// when the probe ran and produced a definitive (True/False) result.
+func (s *Streamer) statusConditions(ctx context.Context, rev uint64, set []string) (conds []*controlstreamv1.ConditionSnapshot, probeOK bool) {
+	if rev != 0 {
+		conds = append(conds, &controlstreamv1.ConditionSnapshot{
+			Type:    condVerified,
+			Status:  "True",
+			Reason:  reasonDigestSetVerified,
+			Message: fmt.Sprintf("revision %d digest set verified", rev),
+		})
+		if cc, ok := s.applier.(ConditionCollector); ok {
+			cctx, cancel := context.WithTimeout(ctx, collectConditionsTimeout)
+			defer cancel()
+			conds = append(conds, cc.CollectConditions(cctx, rev, set)...)
+		}
 	}
-	out := []*controlstreamv1.ConditionSnapshot{{
-		Type:    condVerified,
-		Status:  "True",
-		Reason:  reasonDigestSetVerified,
-		Message: fmt.Sprintf("revision %d digest set verified", rev),
-	}}
-	if cc, ok := s.applier.(ConditionCollector); ok {
-		cctx, cancel := context.WithTimeout(ctx, collectConditionsTimeout)
-		defer cancel()
-		out = append(out, cc.CollectConditions(cctx, rev, set)...)
+	if s.defenseProbe != nil {
+		if snap := s.defenseProbe.Probe(ctx); snap != nil {
+			conds = append(conds, snap)
+			probeOK = snap.GetStatus() != "Unknown"
+		}
+	}
+	return conds, probeOK
+}
+
+// healthyCapabilities reports the declared capabilities that are usable on
+// this connection (§5.2 rule 3). log-proxy needs a log streamer;
+// defense-probe needs an armed probe whose read succeeded; policy-snapshot
+// and unknown capabilities are not reported healthy until implemented.
+func (s *Streamer) healthyCapabilities(probeOK bool) []string {
+	var out []string
+	for _, c := range s.cfg.Capabilities {
+		switch c {
+		case "log-proxy":
+			if s.logs != nil {
+				out = append(out, c)
+			}
+		case "defense-probe":
+			if s.defenseProbe != nil && probeOK {
+				out = append(out, c)
+			}
+		}
 	}
 	return out
 }

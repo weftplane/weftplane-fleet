@@ -1,0 +1,42 @@
+{{- if .Values.rbacSync.enabled }}
+# Namespace-creation hook companion (§7.3, opt-in via rbacSync.enabled;
+# default false): same agent image, `rbac-sync` subcommand. Zero inbound;
+# covered by the agent NetworkPolicy (podSelector matches
+# app.kubernetes.io/name, which these pods carry).
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "weftplane-agent.name" . }}-rbac-sync
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "weftplane-agent.labels" . | nindent 4 }}
+    app.kubernetes.io/component: rbac-sync
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: {{ include "weftplane-agent.name" . }}
+      app.kubernetes.io/component: rbac-sync
+  template:
+    metadata:
+      labels:
+        {{- include "weftplane-agent.labels" . | nindent 8 }}
+        app.kubernetes.io/component: rbac-sync
+    spec:
+      serviceAccountName: {{ include "weftplane-agent.name" . }}-rbac-sync
+      automountServiceAccountToken: true
+      containers:
+        - name: rbac-sync
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default (printf "v%s" .Chart.AppVersion) }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            - rbac-sync
+            - -rbac-sync-agent-name={{ include "weftplane-agent.name" . }}
+            - -rbac-sync-agent-namespace={{ .Release.Namespace }}
+            - -managed-namespace-prefix={{ .Values.managedNamespacePrefix }}
+            - -rbac-sync-interval={{ .Values.rbacSync.interval }}
+          resources:
+            {{- toYaml .Values.rbacSync.resources | nindent 12 }}
+{{- end }}

@@ -51,7 +51,8 @@ extraEnv: {}
 
 # AgentFleet watch scope. Empty ⇒ the release namespace, which is also where
 # the RBAC Role applies — override only when the CRs deliberately live
-# elsewhere and RBAC is provisioned to match.
+# elsewhere and RBAC is provisioned to match. The chart passes this value
+# explicitly; the standalone binary flag defaults to weftplane-system.
 fleetNamespace: ""
 
 # Core internal API for the pre-flight client — ingress from
@@ -68,6 +69,25 @@ networkPolicy:
   # DNATs the kube-apiserver Service IP to node address port 6443. Empty list
   # omits the extra rule; 443 and Core 9443 stay pinned.
   apiserverPodPorts: [6443]
+
+# Pod/container hardening (distroless static + nonroot 65532). The binary
+# writes no files: state is the ConfigMap API, keys/TLS are read-only mounts,
+# so readOnlyRootFilesystem is safe. Override either map to relax; set it to
+# null to omit the securityContext entirely.
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 65532
+  runAsGroup: 65532
+  fsGroup: 65532
+  seccompProfile:
+    type: RuntimeDefault
+
+securityContext:
+  allowPrivilegeEscalation: false
+  capabilities:
+    drop: [ALL]
+  runAsNonRoot: true
+  readOnlyRootFilesystem: true
 
 resources:
   requests: { cpu: 100m, memory: 128Mi }

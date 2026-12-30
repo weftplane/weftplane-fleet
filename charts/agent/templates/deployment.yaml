@@ -44,6 +44,9 @@ spec:
             - -state-namespace={{ .Release.Namespace }}
             - -state-configmap={{ include "weftplane-agent.name" . }}-state
             - -managed-namespace-prefix={{ .Values.managedNamespacePrefix }}
+            - -capabilities={{ join "," .Values.capabilities }}
+            - -defense-probe={{ .Values.defenseProbe.enabled }}
+            - -strict-signatures={{ .Values.signerKeys.strict }}
             {{- with .Values.signerKeys.secretName }}
             {{- range $.Values.signerKeys.keys }}
             - -signer-path={{ $.Values.signerKeys.mountPath }}/{{ . }}

@@ -243,6 +243,31 @@ func TestObserveModePasses(t *testing.T) {
 	}
 }
 
+// Strict-always flip (signature-ref-contract §6): strict + unpinned refuses
+// every delivery; pinned strict is identical to pinned.
+func TestStrictUnpinnedRefuses(t *testing.T) {
+	_, dgst := fixtureSet(t)
+	signer, pubPath := testSigningKey(t)
+	sigRef, err := signer.Sign(fixtureIdentity, fixtureCluster, fixtureRevision, dgst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v, err := NewDigestVerifierMode(nil, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := v.verifySignature(dgst, fixtureRevision, fixtureCluster, sigRef); err == nil {
+		t.Fatal("strict unpinned must refuse signature-bearing deliveries")
+	}
+	if err := v.verifySignature(dgst, fixtureRevision+1, fixtureCluster, ""); err == nil {
+		t.Fatal("strict unpinned must refuse signatureless deliveries")
+	}
+	pinned := pinnedVerifier(t, pubPath)
+	if err := pinned.verifySignature(dgst, fixtureRevision, fixtureCluster, sigRef); err != nil {
+		t.Fatalf("pinned verifier must still verify: %v", err)
+	}
+}
+
 // §5 memoize: the outcome is cached per (cluster, revision, digestSet) — a
 // re-check with a DIFFERENT signatureRef for the same binding is a cache
 // hit, while any new binding re-verifies.

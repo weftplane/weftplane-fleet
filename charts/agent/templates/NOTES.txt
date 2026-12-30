@@ -46,17 +46,34 @@ Required values checklist (the render already enforced everything it could):
   [ ] signerKeys.secretName (optional; empty = observe mode) — when set, the
       Secret MUST already carry every key in signerKeys.keys before
       install/upgrade (a missing file fails the agent closed at boot).
-  [ ] rolebindingNamespaces — must cover every wp-* namespace that will
-      receive delivered work; the agent never creates RoleBindings itself.
+  [ ] rolebindingNamespaces — explicit wp-* namespaces to pre-bind at install.
+      With rbacSync.enabled=true (opt-in; default false) a companion Deployment
+      reconciles the fixed agent RoleBinding into wp-* namespaces created AFTER
+      install too; the agent SA itself never writes RoleBindings.
 
 RBAC scope warning — rolebindingNamespaces auto-detection.
   With networkPolicy.autoDetect=true (the default) the chart binds the agent
   ClusterRole into EVERY namespace matching managedNamespacePrefix ({{ .Values.managedNamespacePrefix }}),
-  excluding the release namespace. That is intentional for the zero-manual
+  excluding the release namespace. That is intentional for a low-friction
   install, but it is broader than an explicit list. For least privilege,
   set networkPolicy.autoDetect=false and list exactly the namespaces that
   will receive delivered work in rolebindingNamespaces. Auto-detected and
   explicit entries are merged and deduped; the release namespace is skipped.
+{{- if .Values.rbacSync.enabled }}
+
+Namespace-creation hook (rbacSync.enabled=true, opt-in):
+  deploy/{{ include "weftplane-agent.name" . }}-rbac-sync runs under its own SA
+  ({{ include "weftplane-agent.name" . }}-rbac-sync) and reconciles the fixed
+  RoleBinding every {{ .Values.rbacSync.interval }} into each wp-* namespace,
+  skipping the release namespace. Kubernetes RBAC cannot constrain create by
+  resourceName or roleRef, so enabling this hook grants that SA cluster-wide
+  rolebindings create and lets it create ARBITRARY RoleBindings (escalation
+  path if compromised); the process writes only the fixed binding shape, and
+  its get is pinned to "{{ include "weftplane-agent.name" . }}". The default
+  install leaves rbacSync.enabled=false and relies on the chart's static
+  rolebindingNamespaces bindings; enabling the hook explicitly acknowledges
+  the residual.
+{{- end }}
 
 Verify:
   kubectl -n {{ .Release.Namespace }} get deploy {{ include "weftplane-agent.name" . }}
@@ -64,6 +81,9 @@ Verify:
   kubectl -n {{ .Release.Namespace }} get pvc {{ include "weftplane-agent.name" . }}-credentials
   kubectl -n {{ .Release.Namespace }} get networkpolicy {{ include "weftplane-agent.name" . }}
   kubectl -n {{ .Release.Namespace }} get rolebindings -l app.kubernetes.io/name={{ include "weftplane-agent.name" . }}
+{{- if .Values.rbacSync.enabled }}
+  kubectl -n {{ .Release.Namespace }} logs deploy/{{ include "weftplane-agent.name" . }}-rbac-sync
+{{- end }}
   kubectl -n {{ .Release.Namespace }} logs deploy/{{ include "weftplane-agent.name" . }}
   kubectl -n {{ .Release.Namespace }} exec deploy/{{ include "weftplane-agent.name" . }} -- \
     /weft-agent probe -state-namespace={{ .Release.Namespace }} -state-configmap={{ include "weftplane-agent.name" . }}-state

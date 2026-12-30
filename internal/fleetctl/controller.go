@@ -2,6 +2,7 @@ package fleetctl
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -13,6 +14,7 @@ import (
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 
 	"github.com/weftplane/weftplane-fleet/internal/agentfleet"
 	"github.com/weftplane/weftplane-fleet/internal/controlstreamv1"
@@ -25,6 +27,39 @@ import (
 // value is "<generation>", optionally ":rollback" to also revert shipped
 // clusters. Any other value is ignored with a loud log.
 const AbortAnnotation = "agents.weftplane.io/fleet-abort"
+
+// WorkspaceAnnotation is the Core-owned workspace UUID marker Fleet mirrors
+// from the source AgentRelease onto AgentFleet metadata so Core can enforce
+// AgentFleet ownership without inferring it from release names or namespaces.
+const WorkspaceAnnotation = "weftplane.io/workspace"
+
+// ReleaseNamespaceAnnotation optionally points at the namespace holding the
+// source AgentRelease when it differs from the AgentFleet namespace (Core
+// creates releases in project namespaces while AgentFleets live in Fleet's
+// namespace). Absent or empty means the AgentFleet namespace.
+const ReleaseNamespaceAnnotation = "weftplane.io/release-namespace"
+
+// workspaceUUIDShape rejects any release marker that is not a canonical
+// lowercase UUID; invalid markers are treated as absent (fail closed).
+var workspaceUUIDShape = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+
+// dns1123LabelShape matches a Kubernetes DNS-1123 label (length checked separately).
+var dns1123LabelShape = regexp.MustCompile(`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`)
+
+// sourceNamespace resolves the namespace holding the source AgentRelease. The
+// annotation is an untrusted pointer: empty defaults to the AgentFleet
+// namespace; any non-empty value must be a DNS-1123 label or resolution fails
+// closed with an error rather than falling back to the AgentFleet namespace.
+func sourceNamespace(f *agentfleet.AgentFleet) (string, error) {
+	ns := f.GetAnnotations()[ReleaseNamespaceAnnotation]
+	if ns == "" {
+		return f.GetNamespace(), nil
+	}
+	if len(ns) > 63 || !dns1123LabelShape.MatchString(ns) {
+		return "", fmt.Errorf("invalid %s annotation %q: must be a DNS-1123 label", ReleaseNamespaceAnnotation, truncate(ns, 64))
+	}
+	return ns, nil
+}
 
 // PreFlight is the gate evaluation (§5.9): Fleet submits
 // (cluster, revision, manifestSet, digestSet) and must not ship on deny or
@@ -81,6 +116,7 @@ type Controller struct {
 	store          *Store
 	mu             sync.Mutex
 	runs           map[string]*fleetRun
+	metrics        *Metrics
 	warnedNoSigner bool
 }
 
@@ -88,11 +124,43 @@ func New(opts Options) *Controller {
 	if opts.Now == nil {
 		opts.Now = time.Now
 	}
-	return &Controller{opts: opts, store: NewStore(), runs: map[string]*fleetRun{}}
+	return &Controller{opts: opts, store: NewStore(), runs: map[string]*fleetRun{}, metrics: NewMetrics()}
 }
 
 // Store exposes the DesiredStateSource backing state.
 func (c *Controller) Store() *Store { return c.store }
+
+// Metrics exposes the /metrics surface handler (fleet_* metrics, §9.3).
+func (c *Controller) Metrics() *Metrics { return c.metrics }
+
+// observeMetrics refreshes the fleet's wave progress and per-cluster revision
+// lag gauges. Callers hold c.mu (or have exclusive run access).
+func (c *Controller) observeMetrics(key string, run *fleetRun) {
+	if run.tracker == nil || len(run.targets) == 0 {
+		c.metrics.RemoveFleet(key)
+		return
+	}
+	wave, ready, targeted := run.tracker.WaveProgress()
+	lags := make(map[string]uint64, len(run.targets))
+	policy := map[string]int{}
+	for _, t := range run.targets {
+		if rev, ok := run.shipped[t.Cluster]; ok && rev > run.acked[t.Cluster] {
+			lags[t.Cluster] = rev - run.acked[t.Cluster]
+		} else {
+			lags[t.Cluster] = 0
+		}
+		for _, c := range run.conds[t.Cluster] {
+			if c.Type == CondPolicyEnforced {
+				if c.Status == metav1.ConditionTrue {
+					policy[t.Cluster] = 1
+				} else {
+					policy[t.Cluster] = 0
+				}
+			}
+		}
+	}
+	c.metrics.ObserveFleet(key, wave, ready, targeted, lags, policy)
+}
 
 // fleetClient binds the typed client to one namespace.
 func (c *Controller) fleetClient(ns string) agentfleet.AgentFleetInterface {
@@ -116,8 +184,9 @@ func (c *Controller) watchClient(ns string) agentfleet.AgentFleetInterface {
 // only through the tracker's gated, hub-side decisions, and a CR write
 // can force a revert/accelerate wave only because revert payloads are
 // hub-signed, previously-published revisions replayed from the store's
-// own history. Authenticated writer identity on this surface is future
-// work (mTLS).
+// own history. The transport is mTLS and the peer is pinned to sa/core
+// (server.RequireCoreCaller); per-agent writer identity/attribution past
+// the relaying Core identity is deferred hardening (design §12).
 func (c *Controller) Sink(cluster string, report *controlstreamv1.StatusReport) error {
 	if cluster == "" || report == nil {
 		return errors.New("fleetctl: empty relay")
@@ -151,6 +220,7 @@ func (c *Controller) Sink(cluster string, report *controlstreamv1.StatusReport) 
 			}
 		}
 		if autoAbort != nil {
+			c.metrics.Abort(AbortCauseRegression)
 			c.revert(ctx, key, run, autoAbort.Clusters,
 				fmt.Sprintf("auto-abort: generation %d revision %d regressed on %s", run.spec.Generation, autoAbort.Revision, strings.Join(autoAbort.Clusters, ",")))
 			run.noteAutoAbort(run.spec.Generation)
@@ -160,6 +230,7 @@ func (c *Controller) Sink(cluster string, report *controlstreamv1.StatusReport) 
 		if err := c.writeStatus(ctx, key, run); err != nil {
 			return err
 		}
+		c.observeMetrics(key, run)
 	}
 	return nil
 }
@@ -183,9 +254,10 @@ type fleetRun struct {
 	// restored are the counters carried in from status/prior run — the
 	// perCluster truth for targets the new generation has not shipped yet.
 	restored map[string]uint64
-	// lastShippedDigest detects the "source release resolved digests
-	// changed" trigger (§3.3); "" until the first ship.
-	lastShippedDigest string
+	// sourceFingerprint is the desired source snapshot; lastShippedFingerprint
+	// is the snapshot whose shipWave0 completed (§3.3). "" until the first ship.
+	sourceFingerprint      string
+	lastShippedFingerprint string
 	// conds per cluster, last report wins (fan-in into perCluster).
 	conds map[string][]metav1.Condition
 	// preflightBlocks carries the last per-cluster deny/unavailable reason.
@@ -399,6 +471,7 @@ func (c *Controller) Reconcile(ctx context.Context, ns, name string) error {
 			// referent 404s surface as ensureRun fetch errors and must keep
 			// the run (auto-abort stays live for its clusters).
 			delete(c.runs, key)
+			c.metrics.RemoveFleet(key)
 			return nil
 		}
 		return fmt.Errorf("get fleet %s: %w", key, err)
@@ -406,6 +479,10 @@ func (c *Controller) Reconcile(ctx context.Context, ns, name string) error {
 
 	if run, ok := c.runs[key]; ok {
 		c.handleAbortAnnotation(ctx, key, run, f)
+	}
+
+	if err := c.syncWorkspaceAnnotation(ctx, key, f); err != nil {
+		return err
 	}
 
 	run, err := c.ensureRun(ctx, key, f)
@@ -421,25 +498,27 @@ func (c *Controller) Reconcile(ctx context.Context, ns, name string) error {
 				"selector", f.Spec.Placement.ClusterSelector,
 				"registry_entries", len(c.opts.Registry.Snapshot()))
 			st := &fleetRun{ns: f.GetNamespace(), name: f.GetName(), shipped: map[string]uint64{}, acked: map[string]uint64{}, restored: map[string]uint64{}, conds: map[string][]metav1.Condition{}}
+			c.metrics.RemoveFleet(key)
 			return c.writeStatus(ctx, key, st)
 		}
 		return err
 	}
+	defer c.observeMetrics(key, run)
 
 	switch {
 	case len(run.shipped) == 0:
 		// A halt recorded for the current generation out-ranks the
 		// first ship — a manual abort racing wave0 must win. This path never
-		// clears a halt (no digest has shipped to change from) and never
+		// clears a halt (no fingerprint has shipped to change from) and never
 		// ships into one; the escape is a generation bump.
 		if !run.tracker.Halted() {
 			if err := c.shipWave0(ctx, key, run); err != nil {
 				return err
 			}
 		}
-	case run.lastShippedDigest != run.proj.Digest:
+	case run.lastShippedFingerprint != run.sourceFingerprint:
 		if run.tracker.Halted() {
-			// A post-abort digest change is a fresh rollout
+			// A post-abort source change is a fresh rollout
 			// — the halt clears first, so shipping never happens while the
 			// status says Aborted.
 			run.startFreshRollout()
@@ -456,6 +535,58 @@ func (c *Controller) Reconcile(ctx context.Context, ns, name string) error {
 		}
 	}
 	return c.writeStatus(ctx, key, run)
+}
+
+// syncWorkspaceAnnotation mirrors the source release's Core-owned workspace
+// marker onto AgentFleet metadata using a key-scoped JSON merge patch. The
+// source release is read from the resolved source namespace (AgentFleet
+// namespace unless weftplane.io/release-namespace points elsewhere); the
+// marker is always written to the AgentFleet in its own namespace. A
+// missing/invalid release marker, an invalid release-namespace annotation, an
+// empty releaseRef name, or a NotFound source release removes only the
+// Fleet-mirrored key (fail closed); only non-NotFound read errors leave the
+// existing marker untouched for normal reconcile retry (documented
+// revocation-lag residual).
+func (c *Controller) syncWorkspaceAnnotation(ctx context.Context, key string, f *agentfleet.AgentFleet) error {
+	sourceNS, nsErr := sourceNamespace(f)
+	if nsErr != nil {
+		slog.Warn("invalid release namespace annotation; treating workspace marker as absent", "fleet", key, "err", nsErr)
+		if _, hasCurrent := f.GetAnnotations()[WorkspaceAnnotation]; hasCurrent {
+			return c.patchWorkspaceAnnotation(ctx, f, nil)
+		}
+		return nil
+	}
+	marker, present, err := c.opts.Reader.WorkspaceMarker(ctx, sourceNS, f.Spec.ReleaseRef.Name)
+	if err != nil && !apierrors.IsNotFound(err) {
+		slog.Warn("workspace marker read failed; leaving AgentFleet annotation unchanged", "fleet", key, "err", err)
+		return nil
+	}
+	current, hasCurrent := f.GetAnnotations()[WorkspaceAnnotation]
+	if err == nil && present && workspaceUUIDShape.MatchString(marker) {
+		if hasCurrent && current == marker {
+			return nil
+		}
+		return c.patchWorkspaceAnnotation(ctx, f, marker)
+	}
+	if !hasCurrent {
+		return nil
+	}
+	return c.patchWorkspaceAnnotation(ctx, f, nil)
+}
+
+func (c *Controller) patchWorkspaceAnnotation(ctx context.Context, f *agentfleet.AgentFleet, value any) error {
+	data, err := json.Marshal(map[string]any{
+		"metadata": map[string]any{
+			"annotations": map[string]any{WorkspaceAnnotation: value},
+		},
+	})
+	if err != nil {
+		return err
+	}
+	if _, err := c.fleetClient(f.GetNamespace()).Patch(ctx, f.GetName(), types.MergePatchType, data, metav1.PatchOptions{}); err != nil {
+		return fmt.Errorf("sync workspace annotation %s/%s: %w", f.GetNamespace(), f.GetName(), err)
+	}
+	return nil
 }
 
 // handleAbortAnnotation processes the manual-abort annotation against run:
@@ -478,6 +609,7 @@ func (c *Controller) handleAbortAnnotation(ctx context.Context, key string, run 
 	}
 	run.handledAbort = gen
 	run.abortedGen = gen
+	c.metrics.Abort(AbortCauseManual)
 	if rollback && len(affected) > 0 {
 		c.revert(ctx, key, run, affected, fmt.Sprintf("manual abort generation %d", gen))
 	} else {
@@ -507,17 +639,35 @@ func parseAbort(v string) (gen int64, rollback bool, ok bool) {
 // regresses, and re-derivation is the only state).
 func (c *Controller) ensureRun(ctx context.Context, key string, f *agentfleet.AgentFleet) (*fleetRun, error) {
 	ns, name := f.GetNamespace(), f.GetName()
+	sourceNS, err := sourceNamespace(f)
+	if err != nil {
+		return nil, fmt.Errorf("fleet %s: %w", key, err)
+	}
 	if run, ok := c.runs[key]; ok && run.spec.Generation == f.GetGeneration() {
-		// Same generation: the source projection may have moved (§3.3
-		// resolved-digests trigger) — re-fetch; the ship trigger in Reconcile
-		// notices the change. A failed fetch keeps the run and its prior
-		// projection serving (availability); the error retries next pass.
-		srcSet, proj, err := c.opts.Reader.Fetch(ctx, ns, f.Spec.ReleaseRef.Name)
+		// Same generation: the source snapshot may have moved (§3.3 source
+		// fingerprint trigger) — re-fetch and rebuild the full placement source
+		// and target values; Reconcile notices the fingerprint change. A failed
+		// fetch keeps the run and its prior snapshot serving (availability);
+		// the error retries next pass.
+		srcSet, proj, err := c.opts.Reader.Fetch(ctx, sourceNS, f.Spec.ReleaseRef.Name)
 		if err != nil {
 			return nil, err
 		}
-		run.srcSet, run.proj = srcSet, proj
-		run.psrc.Digest = proj.Digest
+		psrc := placement.Source{
+			Generation: f.GetGeneration(),
+			Namespace:  sourceNS,
+			Name:       f.Spec.ReleaseRef.Name,
+			Digest:     proj.Digest,
+			Runtime:    proj.Adapter,
+			Values:     proj.Values,
+		}
+		fp, err := placement.SourceFingerprint(psrc, srcSet)
+		if err != nil {
+			return nil, err
+		}
+		run.srcSet, run.proj, run.psrc = srcSet, proj, psrc
+		run.sourceFingerprint = fp
+		run.targets = placement.RefreshTargets(run.targets, psrc, placementOverrides(f))
 		return run, nil
 	}
 	strategy, pct, pause := strategyOf(f.Spec.Placement.Strategy)
@@ -535,20 +685,23 @@ func (c *Controller) ensureRun(ctx context.Context, key string, f *agentfleet.Ag
 			PauseDuration: pause,
 		},
 	}
-	srcSet, proj, err := c.opts.Reader.Fetch(ctx, ns, f.Spec.ReleaseRef.Name)
+	srcSet, proj, err := c.opts.Reader.Fetch(ctx, sourceNS, f.Spec.ReleaseRef.Name)
 	if err != nil {
 		return nil, err
 	}
-	run.srcSet, run.proj = srcSet, proj
-
 	psrc := placement.Source{
 		Generation: f.GetGeneration(),
-		Namespace:  ns,
+		Namespace:  sourceNS,
 		Name:       f.Spec.ReleaseRef.Name,
 		Digest:     proj.Digest,
 		Runtime:    proj.Adapter,
 		Values:     proj.Values,
 	}
+	fp, err := placement.SourceFingerprint(psrc, srcSet)
+	if err != nil {
+		return nil, err
+	}
+	run.srcSet, run.proj, run.psrc, run.sourceFingerprint = srcSet, proj, psrc, fp
 	targets, err := c.resolveTargets(f, psrc)
 	if err != nil {
 		return nil, err
@@ -574,7 +727,7 @@ func (c *Controller) ensureRun(ctx context.Context, key string, f *agentfleet.Ag
 	if prior, ok := c.runs[key]; ok {
 		run.handledAbort = prior.handledAbort
 		run.abortedGen = prior.abortedGen
-		run.lastShippedDigest = prior.lastShippedDigest
+		run.lastShippedFingerprint = prior.lastShippedFingerprint
 		run.autoAborts = prior.autoAborts
 		for cluster, rev := range prior.shipped {
 			pc = append(pc, rollout.PerCluster{Cluster: cluster, Revision: rev})
@@ -654,16 +807,20 @@ func (c *Controller) resolveTargets(f *agentfleet.AgentFleet, psrc placement.Sou
 	if err != nil {
 		return nil, fmt.Errorf("clusterSelector: %w", err)
 	}
-	var overrides []placement.Override
-	for _, o := range f.Spec.Placement.Overrides {
-		overrides = append(overrides, placement.Override{ClusterName: o.ClusterName, Values: valueMap(o.Values)})
-	}
 	in := placement.Input{
 		Source:    psrc,
 		Selector:  sel,
-		Overrides: overrides,
+		Overrides: placementOverrides(f),
 	}
 	return placement.Resolve(in, c.opts.Registry.Snapshot()), nil
+}
+
+func placementOverrides(f *agentfleet.AgentFleet) []placement.Override {
+	overrides := make([]placement.Override, 0, len(f.Spec.Placement.Overrides))
+	for _, o := range f.Spec.Placement.Overrides {
+		overrides = append(overrides, placement.Override{ClusterName: o.ClusterName, Values: valueMap(o.Values)})
+	}
+	return overrides
 }
 
 // valueMap converts typed ValueSource entries to their raw CR shape so
@@ -693,11 +850,12 @@ func (c *Controller) unreachable() map[string]bool {
 	return out
 }
 
-// shipWave0 ships the first wave and marks the digest as shipped. Re-entered
-// when the source digests changed: a mid-rollout change re-ships the tracker's
-// current wave (fresh revisions, new payloads); a completed rollout re-ships
-// every target — the wave machinery is spent and StartWave on the exhausted
-// cursor would panic, but the payload is still the desired state (§3.3).
+// shipWave0 ships the first wave and marks the source fingerprint as shipped.
+// Re-entered when the source fingerprint changed: a mid-rollout change re-ships
+// the tracker's current wave (fresh revisions, new payloads); a completed
+// rollout re-ships every target — the wave machinery is spent and StartWave on
+// the exhausted cursor would panic, but the payload is still the desired state
+// (§3.3).
 func (c *Controller) shipWave0(ctx context.Context, key string, run *fleetRun) error {
 	var wave []string
 	if run.tracker.WaveIndex() < len(run.tracker.Waves()) {
@@ -711,7 +869,7 @@ func (c *Controller) shipWave0(ctx context.Context, key string, run *fleetRun) e
 	if err := c.shipTargets(ctx, key, run, wave); err != nil {
 		return err
 	}
-	run.lastShippedDigest = run.proj.Digest
+	run.lastShippedFingerprint = run.sourceFingerprint
 	return nil
 }
 
@@ -762,14 +920,23 @@ func (c *Controller) shipTargets(ctx context.Context, key string, run *fleetRun,
 		rev := run.tracker.Assign(cluster)
 		manifest, digestSet, err := placement.Compose(run.srcSet, run.psrc, target, rev)
 		if err != nil {
+			reason := placementFailedCompose
+			var rbe *placement.RenderBudgetExceeded
+			if errors.As(err, &rbe) {
+				reason = placement.FailureRenderBudgetExceeded
+			}
+			c.metrics.PlacementFailed(reason)
+			c.event(ctx, run, "PlacementFailed", fmt.Sprintf("cluster %s revision %d: %s: %v", cluster, rev, reason, err))
 			return fmt.Errorf("compose %s for %q: %w", key, cluster, err)
 		}
 		decisionID, err := pf.Allow(ctx, cluster, rev, manifest, digestSet)
 		if err != nil {
 			// Unshipped, unrecorded, loud: the next reconcile retries and the
 			// status write reports the block (availability, not correctness).
-			// The event fires once per distinct reason, not per retry.
+			// The event and the denial counter fire once per distinct reason,
+			// not per retry.
 			if prev, seen := run.preflightBlocks[cluster]; !seen || prev != err.Error() {
+				c.metrics.PreflightDenied()
 				c.event(ctx, run, "PreflightBlocked", fmt.Sprintf("cluster %s revision %d: %v", cluster, rev, err))
 			}
 			slog.Warn("preflight blocked shipping", "fleet", key, "cluster", cluster, "revision", rev, "err", err)

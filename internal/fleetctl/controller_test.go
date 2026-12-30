@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"mime"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -34,6 +36,11 @@ var (
 	digestC = "sha256:" + strings.Repeat("c", 64)
 )
 
+const (
+	testWorkspaceA = "aaaaaaaa-aaaa-7aaa-8aaa-aaaaaaaaaaaa"
+	testWorkspaceB = "bbbbbbbb-bbbb-7bbb-8bbb-bbbbbbbbbbbb"
+)
+
 // preflightStub counts Allow calls; atomic — the Run loop calls from its
 // goroutine.
 type preflightStub struct{ calls atomic.Int64 }
@@ -51,13 +58,17 @@ type testEnv struct {
 
 	watchEnd chan struct{}
 
-	mu           sync.Mutex
-	curFleet     map[string]any // the served fleet object; status writes persist into it
-	release      string
-	fleetGone    bool
-	statuses     []agentfleet.AgentFleetStatus
-	statusWrites int
-	eventNotes   []string
+	mu             sync.Mutex
+	curFleet       map[string]any // the served fleet object; status writes persist into it
+	releases       map[string]string
+	releaseReadLog []string
+	releaseFail    int
+	releaseFailOne int
+	fleetGone      bool
+	fleetPatches   int
+	statuses       []agentfleet.AgentFleetStatus
+	statusWrites   int
+	eventNotes     []string
 }
 
 func (e *testEnv) setFleetGone(gone bool) { e.mu.Lock(); e.fleetGone = gone; e.mu.Unlock() }
@@ -70,7 +81,81 @@ func (e *testEnv) setFleet(s string) {
 	e.mu.Unlock()
 }
 
-func (e *testEnv) setRelease(s string) { e.mu.Lock(); e.release = s; e.mu.Unlock() }
+func (e *testEnv) setFleetAnnotation(k, v string) {
+	e.mu.Lock()
+	md, _ := e.curFleet["metadata"].(map[string]any)
+	anns, _ := md["annotations"].(map[string]any)
+	if anns == nil {
+		anns = map[string]any{}
+		md["annotations"] = anns
+	}
+	anns[k] = v
+	e.mu.Unlock()
+}
+
+func releaseKey(ns, name string) string { return ns + "/" + name }
+
+func releaseIdentity(s string) (ns, name string) {
+	ns, name = testNS, "sample-release"
+	var m map[string]any
+	if json.Unmarshal([]byte(s), &m) == nil {
+		if md, ok := m["metadata"].(map[string]any); ok {
+			if v, _ := md["namespace"].(string); v != "" {
+				ns = v
+			}
+			if v, _ := md["name"].(string); v != "" {
+				name = v
+			}
+		}
+	}
+	return ns, name
+}
+
+func (e *testEnv) setRelease(s string) {
+	ns, name := releaseIdentity(s)
+	e.mu.Lock()
+	e.releases[releaseKey(ns, name)] = s
+	e.mu.Unlock()
+}
+
+func (e *testEnv) setReleaseIn(ns, s string) {
+	_, name := releaseIdentity(s)
+	e.mu.Lock()
+	e.releases[releaseKey(ns, name)] = s
+	e.mu.Unlock()
+}
+
+func (e *testEnv) setReleaseFail(code int) {
+	e.mu.Lock()
+	e.releaseFail = code
+	e.mu.Unlock()
+}
+
+func (e *testEnv) failNextRelease(code int) {
+	e.mu.Lock()
+	e.releaseFailOne = code
+	e.mu.Unlock()
+}
+
+func (e *testEnv) patches() int {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.fleetPatches
+}
+
+func (e *testEnv) fleetAnnotations() map[string]string {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	md, _ := e.curFleet["metadata"].(map[string]any)
+	raw, _ := md["annotations"].(map[string]any)
+	out := make(map[string]string, len(raw))
+	for k, v := range raw {
+		if s, ok := v.(string); ok {
+			out[k] = s
+		}
+	}
+	return out
+}
 
 func (e *testEnv) fleetJSON() string {
 	e.mu.Lock()
@@ -79,10 +164,17 @@ func (e *testEnv) fleetJSON() string {
 	return string(b)
 }
 
-func (e *testEnv) releaseJSON() string {
+func (e *testEnv) releaseJSON(ns, name string) (string, bool) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	return e.release
+	s, ok := e.releases[releaseKey(ns, name)]
+	return s, ok
+}
+
+func (e *testEnv) releaseReads() []string {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return append([]string(nil), e.releaseReadLog...)
 }
 
 func (e *testEnv) snapshot() (n int, sts []agentfleet.AgentFleetStatus, notes []string) {
@@ -92,7 +184,11 @@ func (e *testEnv) snapshot() (n int, sts []agentfleet.AgentFleetStatus, notes []
 }
 
 func fleetBody(gen int64, annotations map[string]string, strategy map[string]any, overrides []any, status map[string]any) string {
-	meta := map[string]any{"name": "sample-fleet", "namespace": testNS, "uid": "u-1", "resourceVersion": "7", "generation": gen}
+	return fleetBodyIn(testNS, gen, annotations, strategy, overrides, status)
+}
+
+func fleetBodyIn(ns string, gen int64, annotations map[string]string, strategy map[string]any, overrides []any, status map[string]any) string {
+	meta := map[string]any{"name": "sample-fleet", "namespace": ns, "uid": "u-1", "resourceVersion": "7", "generation": gen}
 	if annotations != nil {
 		meta["annotations"] = annotations
 	}
@@ -116,48 +212,158 @@ func fleetBody(gen int64, annotations map[string]string, strategy map[string]any
 	return string(b)
 }
 
-func releaseBody(digest string) string {
+func fleetBodyReleaseRef(gen int64, releaseRef string, annotations map[string]string) string {
+	var m map[string]any
+	_ = json.Unmarshal([]byte(fleetBody(gen, annotations, nil, nil, nil)), &m)
+	m["spec"].(map[string]any)["releaseRef"].(map[string]any)["name"] = releaseRef
+	b, _ := json.Marshal(m)
+	return string(b)
+}
+
+func releaseBody(digest string) string { return releaseBodyAnnotated(digest, nil) }
+
+func releaseBodyAnnotated(digest string, annotations map[string]string) string {
+	return releaseBodyIn(testNS, digest, annotations)
+}
+
+func releaseBodyIn(ns, digest string, annotations map[string]string) string {
+	return releaseBodyCustom(ns, digest, annotations, "sample-def", map[string]any{
+		"image": map[string]any{"value": "ghcr.io/example/agent:1"},
+	})
+}
+
+func releaseBodyCustom(ns, digest string, annotations map[string]string, defName string, values map[string]any) string {
+	md := map[string]any{"name": "sample-release", "namespace": ns}
+	if annotations != nil {
+		md["annotations"] = annotations
+	}
 	b, _ := json.Marshal(map[string]any{
 		"apiVersion": "agents.weftplane.io/v1alpha1",
 		"kind":       "AgentRelease",
-		"metadata":   map[string]any{"name": "sample-release", "namespace": testNS},
+		"metadata":   md,
 		"spec": map[string]any{
 			"artifact":      map[string]any{"digest": digest},
-			"definitionRef": map[string]any{"name": "sample-def"},
+			"definitionRef": map[string]any{"name": defName},
 			"runtime":       map[string]any{"adapter": "kagent"},
-			"values":        map[string]any{"image": map[string]any{"value": "ghcr.io/example/agent:1"}},
+			"values":        values,
 		},
 	})
 	return string(b)
 }
 
-var defBody = func() string {
+func defBodyForName(ns, name string) string {
 	b, _ := json.Marshal(map[string]any{
 		"apiVersion": "agents.weftplane.io/v1alpha1",
 		"kind":       "AgentDefinition",
-		"metadata":   map[string]any{"name": "sample-def", "namespace": testNS},
+		"metadata":   map[string]any{"name": name, "namespace": ns},
 		"spec":       map[string]any{},
 	})
 	return string(b)
-}()
+}
 
 func newTestEnv(t *testing.T, fleet string, resync ...time.Duration) *testEnv {
+	t.Helper()
+	return newTestEnvIn(t, testNS, fleet, resync...)
+}
+
+func newTestEnvIn(t *testing.T, fleetNS, fleet string, resync ...time.Duration) *testEnv {
 	t.Helper()
 	rs := time.Duration(0)
 	if len(resync) > 0 {
 		rs = resync[0]
 	}
-	e := &testEnv{pf: &preflightStub{}, watchEnd: make(chan struct{}), release: releaseBody(digestA)}
+	e := &testEnv{
+		pf:       &preflightStub{},
+		watchEnd: make(chan struct{}),
+		releases: map[string]string{releaseKey(testNS, "sample-release"): releaseBody(digestA)},
+	}
 	e.setFleet(fleet)
 	mux := http.NewServeMux()
-	base := "/apis/agents.weftplane.io/v1alpha1/namespaces/" + testNS
 
 	writeJSON := func(w http.ResponseWriter, s string) {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = io.WriteString(w, s)
 	}
 
-	mux.HandleFunc(base+"/agentfleets/sample-fleet", func(w http.ResponseWriter, _ *http.Request) {
+	handleFleetObject := func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPatch {
+			mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+			if err != nil || mediaType != "application/merge-patch+json" {
+				http.Error(w, fmt.Sprintf("PATCH Content-Type = %q, want application/merge-patch+json", r.Header.Get("Content-Type")), http.StatusUnsupportedMediaType)
+				return
+			}
+			b, _ := io.ReadAll(r.Body)
+			var patch map[string]any
+			if err := json.Unmarshal(b, &patch); err != nil {
+				http.Error(w, "decode merge patch: "+err.Error(), http.StatusBadRequest)
+				return
+			}
+			if len(patch) != 1 {
+				http.Error(w, fmt.Sprintf("merge patch has extra fields: %v", patch), http.StatusUnprocessableEntity)
+				return
+			}
+			pmd, ok := patch["metadata"].(map[string]any)
+			if !ok || len(pmd) != 1 {
+				http.Error(w, fmt.Sprintf("merge patch must contain only metadata.annotations: %v", patch), http.StatusUnprocessableEntity)
+				return
+			}
+			panns, ok := pmd["annotations"].(map[string]any)
+			if !ok {
+				http.Error(w, fmt.Sprintf("merge patch metadata must contain only annotations: %v", patch), http.StatusUnprocessableEntity)
+				return
+			}
+			for k, v := range panns {
+				if k != WorkspaceAnnotation {
+					http.Error(w, fmt.Sprintf("unexpected annotation %q in merge patch", k), http.StatusUnprocessableEntity)
+					return
+				}
+				switch v.(type) {
+				case nil, string:
+				default:
+					http.Error(w, fmt.Sprintf("annotation %q must be a string or null", k), http.StatusUnprocessableEntity)
+					return
+				}
+			}
+			e.mu.Lock()
+			if e.fleetGone {
+				e.mu.Unlock()
+				w.WriteHeader(404)
+				return
+			}
+			e.fleetPatches++
+			md, _ := e.curFleet["metadata"].(map[string]any)
+			if md == nil {
+				md = map[string]any{}
+				e.curFleet["metadata"] = md
+			}
+			anns, _ := md["annotations"].(map[string]any)
+			if anns == nil {
+				anns = map[string]any{}
+			}
+			for k, v := range panns {
+				if v == nil {
+					delete(anns, k)
+				} else {
+					anns[k] = v
+				}
+			}
+			if len(anns) > 0 {
+				md["annotations"] = anns
+			} else {
+				delete(md, "annotations")
+			}
+			rv := 7
+			if s, ok := md["resourceVersion"].(string); ok {
+				if n, err := strconv.Atoi(s); err == nil {
+					rv = n
+				}
+			}
+			md["resourceVersion"] = strconv.Itoa(rv + 1)
+			out, _ := json.Marshal(e.curFleet)
+			e.mu.Unlock()
+			writeJSON(w, string(out))
+			return
+		}
 		e.mu.Lock()
 		gone := e.fleetGone
 		e.mu.Unlock()
@@ -166,45 +372,102 @@ func newTestEnv(t *testing.T, fleet string, resync ...time.Duration) *testEnv {
 			return
 		}
 		writeJSON(w, e.fleetJSON())
-	})
-	mux.HandleFunc(base+"/agentfleets/sample-fleet/status", func(w http.ResponseWriter, r *http.Request) {
-		b, _ := io.ReadAll(r.Body)
-		var f agentfleet.AgentFleet
-		_ = json.Unmarshal(b, &f)
-		e.mu.Lock()
-		e.statusWrites++
-		e.statuses = append(e.statuses, f.Status)
-		// Persist like an apiserver: the subresource write lands on the object.
-		var m map[string]any
-		_ = json.Unmarshal(b, &m)
-		if st, ok := m["status"]; ok {
-			e.curFleet["status"] = st
-		}
-		e.mu.Unlock()
-		writeJSON(w, string(b))
-	})
-	mux.HandleFunc(base+"/agentfleets", func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Query().Get("watch") == "true" {
-			w.Header().Set("Content-Type", "application/json")
-			fmt.Fprintf(w, "{\"type\":\"ADDED\",\"object\":%s}\n", e.fleetJSON())
-			if fl, ok := w.(http.Flusher); ok {
-				fl.Flush()
-			}
-			select {
-			case <-r.Context().Done():
-			case <-e.watchEnd:
-			}
+	}
+
+	mux.HandleFunc("/apis/agents.weftplane.io/v1alpha1/namespaces/", func(w http.ResponseWriter, r *http.Request) {
+		const prefix = "/apis/agents.weftplane.io/v1alpha1/namespaces/"
+		parts := strings.Split(strings.TrimPrefix(r.URL.Path, prefix), "/")
+		if len(parts) < 2 {
+			http.NotFound(w, r)
 			return
 		}
-		writeJSON(w, fmt.Sprintf(`{"apiVersion":"agents.weftplane.io/v1alpha1","kind":"AgentFleetList","metadata":{"resourceVersion":"1"},"items":[%s]}`, e.fleetJSON()))
+		ns, resource := parts[0], parts[1]
+		name, sub := "", ""
+		if len(parts) > 2 {
+			name = parts[2]
+		}
+		if len(parts) > 3 {
+			sub = parts[3]
+		}
+		switch resource {
+		case "agentfleets":
+			if ns != fleetNS {
+				http.NotFound(w, r)
+				return
+			}
+			switch {
+			case name == "sample-fleet" && sub == "status":
+				b, _ := io.ReadAll(r.Body)
+				var f agentfleet.AgentFleet
+				_ = json.Unmarshal(b, &f)
+				e.mu.Lock()
+				e.statusWrites++
+				e.statuses = append(e.statuses, f.Status)
+				// Persist like an apiserver: the subresource write lands on the object.
+				var m map[string]any
+				_ = json.Unmarshal(b, &m)
+				if st, ok := m["status"]; ok {
+					e.curFleet["status"] = st
+				}
+				e.mu.Unlock()
+				writeJSON(w, string(b))
+			case name == "sample-fleet" && sub == "":
+				handleFleetObject(w, r)
+			case name == "" && sub == "":
+				if r.URL.Query().Get("watch") == "true" {
+					w.Header().Set("Content-Type", "application/json")
+					fmt.Fprintf(w, "{\"type\":\"ADDED\",\"object\":%s}\n", e.fleetJSON())
+					if fl, ok := w.(http.Flusher); ok {
+						fl.Flush()
+					}
+					select {
+					case <-r.Context().Done():
+					case <-e.watchEnd:
+					}
+					return
+				}
+				writeJSON(w, fmt.Sprintf(`{"apiVersion":"agents.weftplane.io/v1alpha1","kind":"AgentFleetList","metadata":{"resourceVersion":"1"},"items":[%s]}`, e.fleetJSON()))
+			default:
+				http.NotFound(w, r)
+			}
+		case "agentreleases":
+			if name == "" || sub != "" {
+				http.NotFound(w, r)
+				return
+			}
+			e.mu.Lock()
+			e.releaseReadLog = append(e.releaseReadLog, releaseKey(ns, name))
+			fail := e.releaseFailOne
+			e.releaseFailOne = 0
+			if fail == 0 {
+				fail = e.releaseFail
+			}
+			e.mu.Unlock()
+			if fail != 0 {
+				w.WriteHeader(fail)
+				return
+			}
+			s, ok := e.releaseJSON(ns, name)
+			if !ok {
+				http.NotFound(w, r)
+				return
+			}
+			writeJSON(w, s)
+		case "agentdefinitions":
+			if name != "" && sub == "" {
+				writeJSON(w, defBodyForName(ns, name))
+				return
+			}
+			http.NotFound(w, r)
+		default:
+			http.NotFound(w, r)
+		}
 	})
-	mux.HandleFunc(base+"/agentreleases/sample-release", func(w http.ResponseWriter, _ *http.Request) {
-		writeJSON(w, e.releaseJSON())
-	})
-	mux.HandleFunc(base+"/agentdefinitions/sample-def", func(w http.ResponseWriter, _ *http.Request) {
-		writeJSON(w, defBody)
-	})
-	mux.HandleFunc("/apis/events.k8s.io/v1/namespaces/"+testNS+"/events", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/apis/events.k8s.io/v1/namespaces/", func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasSuffix(r.URL.Path, "/events") {
+			http.NotFound(w, r)
+			return
+		}
 		b, _ := io.ReadAll(r.Body)
 		var m map[string]any
 		_ = json.Unmarshal(b, &m)
@@ -246,7 +509,7 @@ func newTestEnv(t *testing.T, fleet string, resync ...time.Duration) *testEnv {
 	})
 	e.ctl = New(Options{
 		Fleets:    cs,
-		Namespace: testNS,
+		Namespace: fleetNS,
 		Registry:  e.reg,
 		Reader:    reader,
 		Preflight: e.pf,
@@ -361,6 +624,16 @@ func TestReconcileSkipsUnchangedStatusAndReship(t *testing.T) {
 	if n != 1 {
 		t.Fatalf("status writes = %d, want 1 (second skipped as unchanged)", n)
 	}
+	e.ctl.mu.Lock()
+	run := e.ctl.runs[testNS+"/sample-fleet"]
+	var fp, last string
+	if run != nil {
+		fp, last = run.sourceFingerprint, run.lastShippedFingerprint
+	}
+	e.ctl.mu.Unlock()
+	if run == nil || fp == "" || fp != last {
+		t.Fatalf("fingerprint = %q, last shipped = %q, want equal non-empty", fp, last)
+	}
 }
 
 func TestSourceDigestChangeReships(t *testing.T) {
@@ -390,6 +663,151 @@ func TestSourceDigestChangeReships(t *testing.T) {
 				t.Fatalf("re-shipped digest = %v, want %s", got, digestB)
 			}
 		}
+	}
+}
+
+func manifestAgentRelease(t *testing.T, manifest []byte) render.CR {
+	t.Helper()
+	set, err := render.ParseManifest(manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, cr := range set {
+		if g, k := cr.GVK(); g == "agents.weftplane.io" && k == "AgentRelease" {
+			return cr
+		}
+	}
+	t.Fatal("AgentRelease missing from manifest")
+	return nil
+}
+
+func TestSameGenerationSourceValuesChangeReships(t *testing.T) {
+	e := newTestEnv(t, fleetBody(1, nil, nil,
+		[]any{map[string]any{"clusterName": "alpha", "values": map[string]any{"logLevel": map[string]any{"value": "debug"}}}}, nil))
+	ctx := context.Background()
+	if err := e.ctl.Reconcile(ctx, testNS, "sample-fleet"); err != nil {
+		t.Fatal(err)
+	}
+	rev, manifest, _, _, err := e.ctl.Store().Current("alpha")
+	if err != nil || rev != 1 {
+		t.Fatalf("alpha rev = %d err %v, want 1", rev, err)
+	}
+	vals := manifestAgentRelease(t, manifest)["spec"].(map[string]any)["values"].(map[string]any)
+	if got := vals["image"].(map[string]any)["value"]; got != "ghcr.io/example/agent:1" {
+		t.Fatalf("initial image = %v, want :1", got)
+	}
+	e.setRelease(releaseBodyCustom(testNS, digestA, nil, "sample-def", map[string]any{
+		"image": map[string]any{"value": "ghcr.io/example/agent:2"},
+	}))
+	if err := e.ctl.Reconcile(ctx, testNS, "sample-fleet"); err != nil {
+		t.Fatal(err)
+	}
+	if got := e.pf.calls.Load(); got != 4 {
+		t.Fatalf("preflight calls = %d, want 4 (reship after values change)", got)
+	}
+	rev, manifest, _, _, err = e.ctl.Store().Current("alpha")
+	if err != nil || rev != 2 {
+		t.Fatalf("alpha rev = %d err %v, want 2", rev, err)
+	}
+	vals = manifestAgentRelease(t, manifest)["spec"].(map[string]any)["values"].(map[string]any)
+	if got := vals["image"].(map[string]any)["value"]; got != "ghcr.io/example/agent:2" {
+		t.Fatalf("re-shipped image = %v, want :2 (stale target values?)", got)
+	}
+	if got := vals["logLevel"].(map[string]any)["value"]; got != "debug" {
+		t.Fatalf("override lost after values refresh: %v", vals)
+	}
+}
+
+func TestSameGenerationReleaseNamespaceRetargetReships(t *testing.T) {
+	const (
+		fleetNS = "weftplane-system"
+		nsA     = "wp-demo-proj-aaaaaaaa"
+		nsB     = "wp-demo-proj-bbbbbbbb"
+	)
+	e := newTestEnvIn(t, fleetNS, fleetBodyIn(fleetNS, 1, map[string]string{
+		ReleaseNamespaceAnnotation: nsA,
+	}, nil,
+		[]any{map[string]any{"clusterName": "alpha", "values": map[string]any{"logLevel": map[string]any{"value": "debug"}}}}, nil))
+	e.setReleaseIn(nsA, releaseBodyCustom(nsA, digestA, map[string]string{WorkspaceAnnotation: testWorkspaceA}, "def-a", map[string]any{
+		"image": map[string]any{"value": "ghcr.io/example/agent:a"},
+	}))
+	e.setReleaseIn(nsB, releaseBodyCustom(nsB, digestA, map[string]string{WorkspaceAnnotation: testWorkspaceB}, "def-b", map[string]any{
+		"image":  map[string]any{"value": "ghcr.io/example/agent:b"},
+		"region": map[string]any{"value": "eu"},
+	}))
+	ctx := context.Background()
+	if err := e.ctl.Reconcile(ctx, fleetNS, "sample-fleet"); err != nil {
+		t.Fatal(err)
+	}
+	if got := e.fleetAnnotations()[WorkspaceAnnotation]; got != testWorkspaceA {
+		t.Fatalf("workspace annotation = %q, want %q", got, testWorkspaceA)
+	}
+	rev, manifest, _, _, err := e.ctl.Store().Current("alpha")
+	if err != nil || rev != 1 {
+		t.Fatalf("alpha rev = %d err %v, want 1", rev, err)
+	}
+	if got := manifestAgentRelease(t, manifest)["metadata"].(map[string]any)["namespace"]; got != nsA {
+		t.Fatalf("initial release namespace = %v, want %s", got, nsA)
+	}
+
+	e.setFleetAnnotation(ReleaseNamespaceAnnotation, nsB)
+	if err := e.ctl.Reconcile(ctx, fleetNS, "sample-fleet"); err != nil {
+		t.Fatal(err)
+	}
+	if got := e.fleetAnnotations()[WorkspaceAnnotation]; got != testWorkspaceB {
+		t.Fatalf("workspace annotation = %q, want %q after retarget", got, testWorkspaceB)
+	}
+	if got := e.pf.calls.Load(); got != 4 {
+		t.Fatalf("preflight calls = %d, want 4 (reship after namespace retarget)", got)
+	}
+	rev, manifest, _, _, err = e.ctl.Store().Current("alpha")
+	if err != nil || rev != 2 {
+		t.Fatalf("alpha rev = %d err %v, want 2", rev, err)
+	}
+	set, err := render.ParseManifest(manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sawDef bool
+	for _, cr := range set {
+		md := cr["metadata"].(map[string]any)
+		if got := md["namespace"]; got != nsB {
+			t.Fatalf("%v/%v namespace = %v, want %s", md["name"], cr["kind"], got, nsB)
+		}
+		if g, k := cr.GVK(); g == "agents.weftplane.io" && k == "AgentDefinition" {
+			sawDef = true
+			if md["name"] != "def-b" {
+				t.Fatalf("referent definition = %v, want def-b", md["name"])
+			}
+		}
+	}
+	if !sawDef {
+		t.Fatal("AgentDefinition missing after retarget")
+	}
+	relCR := manifestAgentRelease(t, manifest)
+	spec := relCR["spec"].(map[string]any)
+	if got := spec["artifact"].(map[string]any)["digest"]; got != digestA {
+		t.Fatalf("digest = %v, want same source digest %s", got, digestA)
+	}
+	vals := spec["values"].(map[string]any)
+	if got := vals["image"].(map[string]any)["value"]; got != "ghcr.io/example/agent:b" {
+		t.Fatalf("re-shipped image = %v, want :b (stale target or old namespace values?)", got)
+	}
+	if got := vals["region"].(map[string]any)["value"]; got != "eu" {
+		t.Fatalf("new source value missing: %v", vals)
+	}
+	if got := vals["logLevel"].(map[string]any)["value"]; got != "debug" {
+		t.Fatalf("override lost after retarget: %v", vals)
+	}
+	e.ctl.mu.Lock()
+	run := e.ctl.runs[fleetNS+"/sample-fleet"]
+	var psrcNS string
+	if run != nil {
+		psrcNS = run.psrc.Namespace
+	}
+	e.ctl.mu.Unlock()
+	if psrcNS != nsB {
+		t.Fatalf("placement source namespace = %q, want %s", psrcNS, nsB)
 	}
 }
 
@@ -1123,6 +1541,401 @@ func TestNoteConditionsCapsCount(t *testing.T) {
 	// The kept prefix is untouched and the marker replaces only the overflow.
 	if cs[0].Type != "Ready00" || cs[62].Type != "Ready62" {
 		t.Fatalf("kept prefix disturbed: first=%q last-kept=%q", cs[0].Type, cs[62].Type)
+	}
+}
+
+func TestReconcileMirrorsWorkspaceAnnotationFromRelease(t *testing.T) {
+	e := newTestEnv(t, fleetBody(1, map[string]string{
+		abortAnnot:         "1",
+		"example.com/keep": "v",
+	}, nil, nil, nil))
+	e.setRelease(releaseBodyAnnotated(digestA, map[string]string{WorkspaceAnnotation: testWorkspaceA}))
+	if err := e.ctl.Reconcile(context.Background(), testNS, "sample-fleet"); err != nil {
+		t.Fatal(err)
+	}
+	anns := e.fleetAnnotations()
+	if anns[WorkspaceAnnotation] != testWorkspaceA {
+		t.Fatalf("workspace annotation = %q, want %q", anns[WorkspaceAnnotation], testWorkspaceA)
+	}
+	if anns[abortAnnot] != "1" || anns["example.com/keep"] != "v" {
+		t.Fatalf("merge patch clobbered unrelated annotations: %v", anns)
+	}
+	if got := e.patches(); got != 1 {
+		t.Fatalf("patches = %d, want 1", got)
+	}
+}
+
+func TestReconcileUpdatesWorkspaceAnnotationWhenMarkerChanges(t *testing.T) {
+	e := newTestEnv(t, fleetBody(1, nil, nil, nil, nil))
+	ctx := context.Background()
+	e.setRelease(releaseBodyAnnotated(digestA, map[string]string{WorkspaceAnnotation: testWorkspaceA}))
+	if err := e.ctl.Reconcile(ctx, testNS, "sample-fleet"); err != nil {
+		t.Fatal(err)
+	}
+	if got := e.fleetAnnotations()[WorkspaceAnnotation]; got != testWorkspaceA {
+		t.Fatalf("workspace annotation = %q, want %q", got, testWorkspaceA)
+	}
+	e.setRelease(releaseBodyAnnotated(digestA, map[string]string{WorkspaceAnnotation: testWorkspaceB}))
+	if err := e.ctl.Reconcile(ctx, testNS, "sample-fleet"); err != nil {
+		t.Fatal(err)
+	}
+	if got := e.fleetAnnotations()[WorkspaceAnnotation]; got != testWorkspaceB {
+		t.Fatalf("workspace annotation = %q, want %q after marker change", got, testWorkspaceB)
+	}
+	if got := e.patches(); got != 2 {
+		t.Fatalf("patches = %d, want 2", got)
+	}
+}
+
+func TestReconcileRemovesWorkspaceAnnotationWhenMarkerAbsentOrInvalid(t *testing.T) {
+	cases := []struct {
+		name        string
+		annotations map[string]string
+	}{
+		{name: "unmarked", annotations: nil},
+		{name: "invalid", annotations: map[string]string{WorkspaceAnnotation: "not-a-uuid"}},
+		{name: "uppercase", annotations: map[string]string{WorkspaceAnnotation: strings.ToUpper(testWorkspaceA)}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newTestEnv(t, fleetBody(1, map[string]string{
+				WorkspaceAnnotation: testWorkspaceA,
+				abortAnnot:          "1",
+				"example.com/keep":  "v",
+			}, nil, nil, nil))
+			e.setRelease(releaseBodyAnnotated(digestA, tc.annotations))
+			if err := e.ctl.Reconcile(context.Background(), testNS, "sample-fleet"); err != nil {
+				t.Fatal(err)
+			}
+			anns := e.fleetAnnotations()
+			if _, ok := anns[WorkspaceAnnotation]; ok {
+				t.Fatalf("workspace annotation survived: %v", anns)
+			}
+			if anns[abortAnnot] != "1" || anns["example.com/keep"] != "v" {
+				t.Fatalf("removal patch clobbered unrelated annotations: %v", anns)
+			}
+			if got := e.patches(); got != 1 {
+				t.Fatalf("patches = %d, want 1", got)
+			}
+		})
+	}
+}
+
+func TestReconcileSkipsWorkspaceRemovalWhenAnnotationAbsent(t *testing.T) {
+	e := newTestEnv(t, fleetBody(1, map[string]string{"example.com/keep": "v"}, nil, nil, nil))
+	e.setRelease(releaseBody(digestA))
+	if err := e.ctl.Reconcile(context.Background(), testNS, "sample-fleet"); err != nil {
+		t.Fatal(err)
+	}
+	if got := e.patches(); got != 0 {
+		t.Fatalf("patches = %d, want 0", got)
+	}
+	if anns := e.fleetAnnotations(); anns[WorkspaceAnnotation] != "" || anns["example.com/keep"] != "v" {
+		t.Fatalf("unexpected annotations: %v", anns)
+	}
+}
+
+func TestReconcileSkipsWorkspacePatchWhenMatching(t *testing.T) {
+	t.Run("propagated then stable", func(t *testing.T) {
+		e := newTestEnv(t, fleetBody(1, nil, nil, nil, nil))
+		e.setRelease(releaseBodyAnnotated(digestA, map[string]string{WorkspaceAnnotation: testWorkspaceA}))
+		ctx := context.Background()
+		if err := e.ctl.Reconcile(ctx, testNS, "sample-fleet"); err != nil {
+			t.Fatal(err)
+		}
+		if got := e.patches(); got != 1 {
+			t.Fatalf("patches after initial sync = %d, want 1", got)
+		}
+		for i := 0; i < 2; i++ {
+			if err := e.ctl.Reconcile(ctx, testNS, "sample-fleet"); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if got := e.patches(); got != 1 {
+			t.Fatalf("patches after matching reconciles = %d, want 1", got)
+		}
+	})
+	t.Run("already matching", func(t *testing.T) {
+		e := newTestEnv(t, fleetBody(1, map[string]string{WorkspaceAnnotation: testWorkspaceA}, nil, nil, nil))
+		e.setRelease(releaseBodyAnnotated(digestA, map[string]string{WorkspaceAnnotation: testWorkspaceA}))
+		ctx := context.Background()
+		if err := e.ctl.Reconcile(ctx, testNS, "sample-fleet"); err != nil {
+			t.Fatal(err)
+		}
+		if err := e.ctl.Reconcile(ctx, testNS, "sample-fleet"); err != nil {
+			t.Fatal(err)
+		}
+		if got := e.patches(); got != 0 {
+			t.Fatalf("patches = %d, want 0", got)
+		}
+		if got := e.fleetAnnotations()[WorkspaceAnnotation]; got != testWorkspaceA {
+			t.Fatalf("workspace annotation = %q, want %q", got, testWorkspaceA)
+		}
+	})
+}
+
+func TestReconcileLeavesWorkspaceAnnotationOnReleaseReadFailure(t *testing.T) {
+	e := newTestEnv(t, fleetBody(1, map[string]string{WorkspaceAnnotation: testWorkspaceA}, nil, nil, nil))
+	e.failNextRelease(http.StatusInternalServerError)
+	if err := e.ctl.Reconcile(context.Background(), testNS, "sample-fleet"); err != nil {
+		t.Fatalf("transient marker read failure should not fail reconcile when Fetch succeeds: %v", err)
+	}
+	if got := e.fleetAnnotations()[WorkspaceAnnotation]; got != testWorkspaceA {
+		t.Fatalf("workspace annotation = %q, want %q after non-NotFound release read failure", got, testWorkspaceA)
+	}
+	if got := e.patches(); got != 0 {
+		t.Fatalf("patches = %d, want 0", got)
+	}
+}
+
+func TestReconcileRemovesWorkspaceAnnotationOnReleaseNotFound(t *testing.T) {
+	e := newTestEnv(t, fleetBody(1, map[string]string{
+		WorkspaceAnnotation: testWorkspaceA,
+		abortAnnot:          "1",
+		"example.com/keep":  "v",
+	}, nil, nil, nil))
+	e.setReleaseFail(http.StatusNotFound)
+	ctx := context.Background()
+	if err := e.ctl.Reconcile(ctx, testNS, "sample-fleet"); err == nil {
+		t.Fatal("missing source release should surface as reconcile error from Fetch")
+	}
+	anns := e.fleetAnnotations()
+	if _, ok := anns[WorkspaceAnnotation]; ok {
+		t.Fatalf("stale workspace annotation survived NotFound: %v", anns)
+	}
+	if anns[abortAnnot] != "1" || anns["example.com/keep"] != "v" {
+		t.Fatalf("removal patch clobbered unrelated annotations: %v", anns)
+	}
+	if got := e.patches(); got != 1 {
+		t.Fatalf("patches = %d, want 1", got)
+	}
+	if err := e.ctl.Reconcile(ctx, testNS, "sample-fleet"); err == nil {
+		t.Fatal("missing source release should still surface as reconcile error")
+	}
+	if got := e.patches(); got != 1 {
+		t.Fatalf("second reconcile patched again after removal: %d", got)
+	}
+}
+
+func TestReconcileRemovesWorkspaceAnnotationForEmptyReleaseRef(t *testing.T) {
+	e := newTestEnv(t, fleetBodyReleaseRef(1, "", map[string]string{
+		WorkspaceAnnotation: testWorkspaceA,
+		abortAnnot:          "1",
+		"example.com/keep":  "v",
+	}))
+	ctx := context.Background()
+	if err := e.ctl.Reconcile(ctx, testNS, "sample-fleet"); err == nil {
+		t.Fatal("empty releaseRef should surface as reconcile error from Fetch")
+	}
+	anns := e.fleetAnnotations()
+	if _, ok := anns[WorkspaceAnnotation]; ok {
+		t.Fatalf("stale workspace annotation survived empty releaseRef: %v", anns)
+	}
+	if anns[abortAnnot] != "1" || anns["example.com/keep"] != "v" {
+		t.Fatalf("removal patch clobbered unrelated annotations: %v", anns)
+	}
+	if got := e.patches(); got != 1 {
+		t.Fatalf("patches = %d, want 1", got)
+	}
+	if err := e.ctl.Reconcile(ctx, testNS, "sample-fleet"); err == nil {
+		t.Fatal("empty releaseRef should still surface as reconcile error")
+	}
+	if got := e.patches(); got != 1 {
+		t.Fatalf("second reconcile patched again after removal: %d", got)
+	}
+}
+
+func TestReconcileResolvesSourceReleaseInProjectNamespace(t *testing.T) {
+	const (
+		fleetNS  = "weftplane-system"
+		sourceNS = "wp-demo-proj-1a2b3c4d"
+	)
+	e := newTestEnvIn(t, fleetNS, fleetBodyIn(fleetNS, 1, map[string]string{
+		ReleaseNamespaceAnnotation: sourceNS,
+	}, nil, nil, nil))
+	e.setReleaseIn(sourceNS, releaseBodyIn(sourceNS, digestA, map[string]string{WorkspaceAnnotation: testWorkspaceA}))
+	// A same-named release in the AgentFleet namespace must never be used.
+	e.setReleaseIn(fleetNS, releaseBodyIn(fleetNS, digestB, map[string]string{WorkspaceAnnotation: testWorkspaceB}))
+
+	ctx := context.Background()
+	if err := e.ctl.Reconcile(ctx, fleetNS, "sample-fleet"); err != nil {
+		t.Fatal(err)
+	}
+	anns := e.fleetAnnotations()
+	if anns[WorkspaceAnnotation] != testWorkspaceA {
+		t.Fatalf("workspace annotation = %q, want %q from %s", anns[WorkspaceAnnotation], testWorkspaceA, sourceNS)
+	}
+	if anns[ReleaseNamespaceAnnotation] != sourceNS {
+		t.Fatalf("release-namespace annotation = %q, want %q", anns[ReleaseNamespaceAnnotation], sourceNS)
+	}
+	if got := e.patches(); got != 1 {
+		t.Fatalf("patches = %d, want 1", got)
+	}
+	var sourceReads, fleetReads int
+	for _, key := range e.releaseReads() {
+		switch key {
+		case releaseKey(sourceNS, "sample-release"):
+			sourceReads++
+		case releaseKey(fleetNS, "sample-release"):
+			fleetReads++
+		}
+	}
+	if sourceReads == 0 {
+		t.Fatal("source release was never read from the annotated project namespace")
+	}
+	if fleetReads != 0 {
+		t.Fatalf("same-named decoy release in %s was read %d time(s)", fleetNS, fleetReads)
+	}
+
+	rev, manifest, _, _, err := e.ctl.Store().Current("alpha")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rev != 1 {
+		t.Fatalf("alpha rev = %d, want 1", rev)
+	}
+	set, err := render.ParseManifest(manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sawRelease, sawDef bool
+	for _, cr := range set {
+		md := cr["metadata"].(map[string]any)
+		if ns, _ := md["namespace"].(string); ns != sourceNS {
+			t.Fatalf("rendered CR %v/%v namespace = %q, want source %q", md["name"], cr["kind"], ns, sourceNS)
+		}
+		g, k := cr.GVK()
+		if g != "agents.weftplane.io" {
+			continue
+		}
+		switch k {
+		case "AgentRelease":
+			sawRelease = true
+			if md["name"] != "sample-release" {
+				t.Fatalf("release name = %v, want sample-release", md["name"])
+			}
+			spec := cr["spec"].(map[string]any)
+			if spec["artifact"].(map[string]any)["digest"] != digestA {
+				t.Fatalf("pinned digest = %v, want source digest %s (decoy in fleet namespace used?)", spec["artifact"].(map[string]any)["digest"], digestA)
+			}
+		case "AgentDefinition":
+			sawDef = true
+		}
+	}
+	if !sawRelease || !sawDef {
+		t.Fatalf("composed set missing source CRs: release=%v definition=%v", sawRelease, sawDef)
+	}
+
+	e.ctl.mu.Lock()
+	run := e.ctl.runs[fleetNS+"/sample-fleet"]
+	var srcNS, srcName, runNS string
+	if run != nil {
+		srcNS, srcName, runNS = run.psrc.Namespace, run.psrc.Name, run.ns
+	}
+	e.ctl.mu.Unlock()
+	if run == nil {
+		t.Fatal("run missing after reconcile")
+	}
+	if srcNS != sourceNS || srcName != "sample-release" {
+		t.Fatalf("placement source = %s/%s, want %s/sample-release", srcNS, srcName, sourceNS)
+	}
+	if runNS != fleetNS {
+		t.Fatalf("run namespace = %q, want AgentFleet namespace %q", runNS, fleetNS)
+	}
+	if n, _, _ := e.snapshot(); n != 1 {
+		t.Fatalf("status writes = %d, want 1", n)
+	}
+}
+
+func TestReconcileReleaseNamespaceDefaultsToFleetNamespace(t *testing.T) {
+	cases := []struct {
+		name        string
+		annotations map[string]string
+	}{
+		{name: "absent", annotations: nil},
+		{name: "explicitly empty", annotations: map[string]string{ReleaseNamespaceAnnotation: ""}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newTestEnv(t, fleetBody(1, tc.annotations, nil, nil, nil))
+			e.setRelease(releaseBodyAnnotated(digestA, map[string]string{WorkspaceAnnotation: testWorkspaceA}))
+			if err := e.ctl.Reconcile(context.Background(), testNS, "sample-fleet"); err != nil {
+				t.Fatal(err)
+			}
+			if got := e.fleetAnnotations()[WorkspaceAnnotation]; got != testWorkspaceA {
+				t.Fatalf("workspace annotation = %q, want %q", got, testWorkspaceA)
+			}
+			e.ctl.mu.Lock()
+			run := e.ctl.runs[testNS+"/sample-fleet"]
+			srcNS := ""
+			if run != nil {
+				srcNS = run.psrc.Namespace
+			}
+			e.ctl.mu.Unlock()
+			if srcNS != testNS {
+				t.Fatalf("placement source namespace = %q, want AgentFleet namespace %q", srcNS, testNS)
+			}
+		})
+	}
+}
+
+func TestReconcileInvalidReleaseNamespaceFailsClosed(t *testing.T) {
+	cases := []struct {
+		name  string
+		value string
+	}{
+		{name: "underscore and uppercase", value: "Bad_NS"},
+		{name: "too long", value: strings.Repeat("a", 64)},
+		{name: "whitespace", value: " "},
+		{name: "slash", value: "a/b"},
+		{name: "leading dash", value: "-leading"},
+		{name: "trailing dash", value: "trailing-"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newTestEnv(t, fleetBody(1, map[string]string{
+				WorkspaceAnnotation:        testWorkspaceA,
+				ReleaseNamespaceAnnotation: tc.value,
+				abortAnnot:                 "1",
+				"example.com/keep":         "v",
+			}, nil, nil, nil))
+			// A valid decoy in the AgentFleet namespace: a silent fallback
+			// would reconcile successfully and overwrite the marker.
+			e.setReleaseIn(testNS, releaseBodyAnnotated(digestA, map[string]string{WorkspaceAnnotation: testWorkspaceB}))
+			ctx := context.Background()
+			err := e.ctl.Reconcile(ctx, testNS, "sample-fleet")
+			if err == nil {
+				t.Fatal("invalid release-namespace annotation must fail closed")
+			}
+			if !strings.Contains(err.Error(), ReleaseNamespaceAnnotation) {
+				t.Fatalf("error %q does not name %s", err, ReleaseNamespaceAnnotation)
+			}
+			anns := e.fleetAnnotations()
+			if _, ok := anns[WorkspaceAnnotation]; ok {
+				t.Fatalf("stale workspace annotation survived invalid release namespace: %v", anns)
+			}
+			if anns[ReleaseNamespaceAnnotation] != tc.value {
+				t.Fatalf("release-namespace annotation changed to %q", anns[ReleaseNamespaceAnnotation])
+			}
+			if anns[abortAnnot] != "1" || anns["example.com/keep"] != "v" {
+				t.Fatalf("removal patch clobbered unrelated annotations: %v", anns)
+			}
+			if got := e.patches(); got != 1 {
+				t.Fatalf("patches = %d, want 1", got)
+			}
+			if reads := e.releaseReads(); len(reads) != 0 {
+				t.Fatalf("invalid annotation must fail before source lookup, read %v", reads)
+			}
+			if err := e.ctl.Reconcile(ctx, testNS, "sample-fleet"); err == nil {
+				t.Fatal("invalid release-namespace annotation must keep failing")
+			}
+			if got := e.patches(); got != 1 {
+				t.Fatalf("second reconcile patched again after removal: %d", got)
+			}
+			if reads := e.releaseReads(); len(reads) != 0 {
+				t.Fatalf("second invalid reconcile performed source lookup %v", reads)
+			}
+		})
 	}
 }
 

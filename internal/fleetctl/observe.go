@@ -14,6 +14,8 @@ const (
 	CondReady      = "Ready"
 	CondSyncFailed = "SyncFailed"
 	CondViolation  = "Violation"
+	// CondPolicyEnforced is the defense probe's set-level attestation (§5.8).
+	CondPolicyEnforced = "PolicyEnforced"
 )
 
 // MapReport converts one relayed agent status into a tracker Observation

@@ -8,6 +8,7 @@ package agent
 import (
 	"context"
 	"errors"
+	"strings"
 
 	controlstreamv1 "github.com/weftplane/weftplane-fleet/internal/controlstreamv1"
 	"github.com/weftplane/weftplane-fleet/internal/render"
@@ -97,7 +98,7 @@ type LogStreamer interface {
 // Config is the agent runtime configuration (chart values, §9.1).
 type Config struct {
 	HubEndpoint            string   // hub.weftplane.example:9443 (TLS-passthrough ingress to Core)
-	ClusterName            string   // "" ⇒ read from the bootstrap Secret record
+	ClusterName            string   // agent identity (required; must equal the bootstrap token's cluster)
 	BootstrapTokenPath     string   // mounted weftplane-bootstrap token (kubelet resolves the Secret — the agent never API-reads Secrets)
 	CAPath                 string   // pinned platform CA bundle
 	IssuedCAPath           string   // refreshed CA bundle persisted from renewal/re-issue; preferred over CAPath when present
@@ -119,4 +120,21 @@ func (c *Config) ManagedNamespace(ns string) bool {
 		prefix = "wp-"
 	}
 	return len(ns) >= len(prefix) && ns[:len(prefix)] == prefix
+}
+
+// ParseCapabilities parses a comma-separated declared capability set
+// (§5.2 rule 3), trimming whitespace, dropping empties and deduplicating in
+// declaration order.
+func ParseCapabilities(s string) []string {
+	var out []string
+	seen := map[string]bool{}
+	for _, part := range strings.Split(s, ",") {
+		c := strings.TrimSpace(part)
+		if c == "" || seen[c] {
+			continue
+		}
+		seen[c] = true
+		out = append(out, c)
+	}
+	return out
 }
