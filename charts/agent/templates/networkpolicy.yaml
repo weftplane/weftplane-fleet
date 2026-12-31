@@ -15,7 +15,13 @@
 # autoDetect derives. apiserverPort is 443 when explicit CIDRs are pinned
 # (the 1.0.1 default, in-cluster Service ClusterIP) and 6443 when the CIDRs
 # were auto-derived, unless networkPolicy.apiserverPort is set.
+{{- include "weftplane-agent.checkNetworkPolicyTypes" . -}}
 {{ $any := .Values.networkPolicy.allowAnyEgress -}}
+{{- if $any }}
+{{- /* Explicit CIDRs stay format-validated even though any mode ignores them. */ -}}
+{{- $_ := include "weftplane-agent.explicitApiserverCidrs" . -}}
+{{- $_ := include "weftplane-agent.explicitHubCidrs" . -}}
+{{- end }}
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:

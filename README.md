@@ -38,8 +38,8 @@ registration + control-stream protocol.
 Fleet (management cluster, alongside Core):
 
 ```sh
-helm pull oci://ghcr.io/weftplane/weftplane-fleet --version 1.0.5
-helm install weftplane-fleet oci://ghcr.io/weftplane/weftplane-fleet --version 1.0.5 \
+helm pull oci://ghcr.io/weftplane/weftplane-fleet --version 1.0.6
+helm install weftplane-fleet oci://ghcr.io/weftplane/weftplane-fleet --version 1.0.6 \
   -n weftplane-system \
   --set signingKey.secretName=<signing-key-secret> \
   --set apiTLS.existingSecret=<api-tls-secret>
@@ -50,12 +50,37 @@ Installing outside `weftplane-system` requires Core's
 namespace (`fleet.fleetNamespace`, or the umbrella release namespace when
 empty) to agree.
 
+The Fleet chart's NetworkPolicy is **fail-closed by default**: no apiserver
+egress rule renders until `networkPolicy.allowEgressCIDRs` pins the
+control-plane/Service CIDR(s) (`--set 'networkPolicy.allowEgressCIDRs={<cidr>}'`)
+or `networkPolicy.allowAnyEgress=true` opts into `0.0.0.0/0` (development
+only); on post-DNAT CNIs such as Calico/Canal also set
+`networkPolicy.apiserverPodPorts={6443}`. Both charts validate every
+explicit CIDR strictly as an IPv4/IPv6 `<ip>/<prefix>` string (no whitespace
+or zone; IPv4 octets 0–255 with prefix 0–32; IPv6 hex groups with at most
+one `::` and prefix 0–128); malformed entries fail the render. A catch-all
+`/0` entry (any `<addr>/0`) is refused unless `networkPolicy.allowAnyEgress`
+is the boolean `true` (a string `"true"` fails; the fleet chart names the
+umbrella path `fleet.networkPolicy.allowAnyEgress`), and the networkPolicy
+boolean flags must be booleans. Core 9443 and cluster DNS egress always
+render. Both charts accept an optional `image.digest`
+(`sha256:<64 lowercase hex>`): when set the image renders as
+`<repository>@<digest>` (tag ignored) and a malformed digest fails the render.
+
+The `weftplane-fleet` and `weftplane-agent` images and both OCI charts
+(`weftplane-fleet`, `weftplane-agent`) are keyless cosign-signed. Images carry
+SPDX JSON SBOM and SLSA-lite provenance attestations (verified in-workflow),
+and each release creates a GitHub release with both chart packages attached;
+all come from the shared `component-release.yml` workflow in
+`weftplane/weftplane`, which requires a successful `ci.yml` push run on `main`
+for the tagged commit before publishing.
+
 Agent (each workload cluster; `cluster.name` is required and must equal the
 name the bootstrap token was minted for):
 
 ```sh
-helm pull oci://ghcr.io/weftplane/weftplane-agent --version 1.0.5
-helm install weftplane-agent oci://ghcr.io/weftplane/weftplane-agent --version 1.0.5 \
+helm pull oci://ghcr.io/weftplane/weftplane-agent --version 1.0.6
+helm install weftplane-agent oci://ghcr.io/weftplane/weftplane-agent --version 1.0.6 \
   -n weftplane-agent --create-namespace \
   --set cluster.name=<registered-cluster-name> \
   --set hub.endpoint=<hub-host>:9443   # omit only for same-cluster (defaults to weftplane-core.<hub.namespace>.svc:9443)
@@ -70,8 +95,8 @@ acknowledges that the companion ServiceAccount gets cluster-wide `rolebindings`
 
 See [`charts/fleet/README.md`](charts/fleet/README.md) and
 [`charts/agent/README.md`](charts/agent/README.md) for the value contracts and
-footguns (signing key, API TLS, network CIDRs, credentials PVC, RBAC scope,
-opt-in `rbacSync` namespace-creation hook). Release notes:
+footguns (signing key, API TLS, fail-closed network CIDR keys, `image.digest`,
+credentials PVC, RBAC scope, opt-in `rbacSync` namespace-creation hook). Release notes:
 [`CHANGELOG.md`](CHANGELOG.md).
 
 ## Layout

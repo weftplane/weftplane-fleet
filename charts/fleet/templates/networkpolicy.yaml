@@ -1,9 +1,19 @@
 # §7.6 fleet controller: default-deny mesh member. Ingress ONLY from
 # the Core pod selector on 9443 (§5.9 internal API; nothing else dials
-# Fleet); egress to apiserver 443, post-DNAT apiserver pod ports (default
-# 6443) and Core 9443 (pre-flight client).
+# Fleet); egress to Core 9443 (pre-flight client), cluster DNS, and —
+# fail-closed by default — apiserver 443 + post-DNAT apiserver pod ports
+# (apiserverPodPorts, default []) only when at least one egress destination
+# exists (allowEgressCIDRs non-empty or allowAnyEgress=true).
 # Postgres: none needed — CRD-only.
+{{- if not (kindIs "bool" .Values.networkPolicy.enabled) }}
+{{- fail (printf "weftplane-fleet: networkPolicy.enabled must be a boolean (true/false), got %s" (kindOf .Values.networkPolicy.enabled)) }}
+{{- end }}
 {{- if .Values.networkPolicy.enabled }}
+{{- if not (kindIs "bool" .Values.networkPolicy.allowAnyEgress) }}
+{{- fail (printf "weftplane-fleet: networkPolicy.allowAnyEgress must be a boolean (true/false), got %s" (kindOf .Values.networkPolicy.allowAnyEgress)) }}
+{{- end }}
+{{- $egressCIDRs := include "weftplane-fleet.egressCIDRs" . | fromJsonArray }}
+{{- $podPorts := include "weftplane-fleet.apiserverPodPorts" . | fromJsonArray }}
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -26,19 +36,17 @@ spec:
       ports:
         - { protocol: TCP, port: 9443 }
   egress:
+    {{- /* Fail-closed: an empty CIDR list (and allowAnyEgress=false) renders
+    no apiserver rule at all — an empty ipBlock/to block would allow all. */}}
+    {{- range $cidr := $egressCIDRs }}
     - to:
-        - ipBlock: { cidr: 0.0.0.0/0 } # kube-apiserver Service CIDR — tightened by the installer
+        - ipBlock: { cidr: {{ $cidr | quote }} }
       ports:
         - { protocol: TCP, port: 443 }
-    # Post-DNAT CNIs (Calico/Canal) see the apiserver pod port after
-    # kube-proxy DNATs the Service IP to a node address.
-    {{- $podPorts := include "weftplane-fleet.apiserverPodPorts" . | fromJsonArray }}
-    {{- with $podPorts }}
-    - to:
-        - ipBlock: { cidr: 0.0.0.0/0 }
-      ports:
-        {{- range . }}
-        - { protocol: TCP, port: {{ int . }} }
+        {{- /* Post-DNAT CNIs (Calico/Canal) see the apiserver pod port after
+        kube-proxy DNATs the Service IP to a node address. */}}
+        {{- range $port := $podPorts }}
+        - { protocol: TCP, port: {{ int $port }} }
         {{- end }}
     {{- end }}
     - to:

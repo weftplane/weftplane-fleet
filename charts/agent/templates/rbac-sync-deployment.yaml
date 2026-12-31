@@ -29,7 +29,7 @@ spec:
       automountServiceAccountToken: true
       containers:
         - name: rbac-sync
-          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default (printf "v%s" .Chart.AppVersion) }}"
+          image: {{ include "weftplane-agent.image" . | quote }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           args:
             - rbac-sync

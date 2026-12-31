@@ -10,7 +10,12 @@ replicaCount: 1
 
 image:
   repository: ghcr.io/weftplane/weftplane-agent
-  tag: ""            # defaults to v-prefixed .Chart.AppVersion; production installs pin a digest
+  tag: ""            # defaults to v-prefixed .Chart.AppVersion when image.digest is empty
+  # Optional image digest (sha256:<64 lowercase hex>): when set the image
+  # renders as repository@digest (tag ignored); malformed values fail the
+  # render. Applies to the agent and the opt-in rbac-sync companion (same
+  # image).
+  digest: ""
   pullPolicy: IfNotPresent
 
 hub:
@@ -110,14 +115,20 @@ networkPolicy:
   # Core pod found, the helper returns empty and the render fails asking for
   # hubCidr(s) instead of silently pinning the local pod CIDR.
   # Explicit CIDR values below win over auto-detection. Empty-string entries
-  # in the explicit lists are ignored; 0.0.0.0/0 or ::/0 is refused unless
-  # allowAnyEgress.
+  # in the explicit lists are ignored. Entries must be strict IPv4/IPv6 CIDRs
+  # "<ip>/<prefix>" with no whitespace or zone (IPv4: 4 decimal octets 0-255,
+  # prefix 0-32; IPv6: 1-4 hex-digit groups, at most one "::", fewer than 8
+  # groups with "::" / exactly 8 without, prefix 0-128); malformed entries
+  # fail the render. A prefix length of 0 (any <addr>/0) is catch-all and is
+  # refused unless allowAnyEgress is true.
   autoDetect: true
-  # Egress pinned by default (§7.6 / S-fleet-2.1). The CIDR rules are
+  # Egress pinned by default (§7.6 / S-fleet-2.1). Must be a boolean
+  # (true/false, not a string); autoDetect likewise. The CIDR rules are
   # REQUIRED unless allowAnyEgress is true (and auto-detection cannot supply
   # them). allowAnyEgress: true takes PRECEDENCE over explicit CIDRs: the
   # apiserver/hub rules collapse to 0.0.0.0/0 and explicit values do NOT win
-  # in that mode (the DNS rule stays pinned).
+  # in that mode (the DNS rule stays pinned). Explicit CIDRs are still
+  # validated in that mode; catch-all /0 entries are accepted then.
   allowAnyEgress: false
   apiserverCidr: ""   # legacy single CIDR; apiserverCidrs (list) wins over it
   apiserverCidrs: []  # explicit list; empty ⇒ auto-detect

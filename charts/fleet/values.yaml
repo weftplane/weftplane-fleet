@@ -21,7 +21,11 @@ leaderElection:
 
 image:
   repository: ghcr.io/weftplane/weftplane-fleet
-  tag: "" # defaults to v-prefixed .Chart.AppVersion; production installs pin a digest
+  tag: "" # defaults to v-prefixed .Chart.AppVersion when image.digest is empty
+  # Optional image digest (sha256:<64 lowercase hex>): when set the image
+  # renders as repository@digest (tag ignored); malformed values fail the
+  # render.
+  digest: ""
   pullPolicy: IfNotPresent
 
 # Cosign signing key: volume-mounted from a Secret, NEVER an env value and
@@ -64,11 +68,27 @@ coreSelector: # pod labels of Core in weftplane-system
 networkPolicy:
   enabled: true
   coreNamespace: weftplane-system
-  # Extra apiserver pod ports allowed to 0.0.0.0/0 TCP alongside the pinned
-  # Service port 443. Post-DNAT CNIs (Calico/Canal) enforce after kube-proxy
-  # DNATs the kube-apiserver Service IP to node address port 6443. Empty list
-  # omits the extra rule; 443 and Core 9443 stay pinned.
-  apiserverPodPorts: [6443]
+  # Destination CIDRs allowed for kube-apiserver egress: TCP 443 (pre-DNAT
+  # Service VIP) and any apiserverPodPorts below. One ipBlock rule per port
+  # set per CIDR. [] renders no apiserver egress rule (fail-closed; the
+  # defaults render only Core 9443 and cluster DNS egress). Each entry must
+  # be a strict IPv4/IPv6 CIDR "<ip>/<prefix>" with no whitespace or zone
+  # (IPv4: 4 decimal octets 0-255, prefix 0-32; IPv6: 1-4 hex-digit groups,
+  # at most one "::", fewer than 8 groups with "::" / exactly 8 without,
+  # prefix 0-128). A prefix length of 0 (any <addr>/0) is catch-all and is
+  # refused unless allowAnyEgress=true; malformed entries fail the render.
+  allowEgressCIDRs: []
+  # Boolean opt-in (must be true/false, not a string) to render 0.0.0.0/0
+  # as an apiserver egress destination and to accept catch-all /0 entries
+  # (development only; pin allowEgressCIDRs in production).
+  allowAnyEgress: false
+  # Post-DNAT apiserver pod ports allowed on egress (TCP 1..65535). Default
+  # [] is fail-closed (no post-DNAT rule); set [6443] for CNIs such as
+  # Calico/Canal that DNAT the apiserver Service (:443) to node port :6443,
+  # and pin allowEgressCIDRs to the node/pod destination IPs. Rules render
+  # only when at least one egress destination exists (allowEgressCIDRs
+  # non-empty or allowAnyEgress=true).
+  apiserverPodPorts: []
 
 # Pod/container hardening (distroless static + nonroot 65532). The binary
 # writes no files: state is the ConfigMap API, keys/TLS are read-only mounts,

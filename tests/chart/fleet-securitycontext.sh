@@ -88,4 +88,26 @@ empty_out="$(render --namespace weftplane-system \
 [ -z "$(pod_sc <<<"$empty_out")" ] || fail "podSecurityContext=null must omit pod securityContext"
 [ -z "$(container_sc <<<"$empty_out")" ] || fail "securityContext=null must omit container securityContext"
 
+# Image reference: image.digest (sha256:<64 lowercase hex>) pins by digest
+# and ignores image.tag; empty digest keeps the tag form; malformed fails.
+digest="sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+tag_out="$(render --namespace weftplane-system --set image.tag=1.2.3)" || fail "tag render failed"
+grep -Fq 'image: "ghcr.io/weftplane/weftplane-fleet:1.2.3"' <<<"$tag_out" \
+  || fail "tag image: expected repo:tag"
+
+digest_out="$(render --namespace weftplane-system \
+  --set image.tag=1.2.3 --set "image.digest=$digest")" || fail "digest render failed"
+grep -Fq "image: \"ghcr.io/weftplane/weftplane-fleet@$digest\"" <<<"$digest_out" \
+  || fail "digest image: expected repo@digest"
+if grep -Fq 'weftplane-fleet:1.2.3' <<<"$digest_out"; then
+  fail "digest image: tag must be ignored when digest is set"
+fi
+
+for bad in "sha256:xyz" "sha256:ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef0123456789" "sha512:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"; do
+  if render --namespace weftplane-system --set "image.digest=$bad" >/dev/null 2>&1; then
+    fail "malformed digest '$bad': render unexpectedly succeeded"
+  fi
+done
+
 echo "fleet securityContext assertions passed"

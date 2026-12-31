@@ -5,6 +5,7 @@
 set -euo pipefail
 
 chart="charts/agent"
+app_version="$(helm show chart "$chart" | awk '/^appVersion:/ { gsub(/"/, "", $2); print $2 }')"
 base=(
   --set cluster.name=ci-conformance
   --set credentials.storageClass=standard
@@ -31,6 +32,19 @@ assert_absent() {
   local out="$1" needle="$2" label="$3"
   if grep -Fq -- "$needle" <<<"$out"; then
     fail "$label: unexpected '$needle'"
+  fi
+}
+
+assert_render_fails() {
+  local label="$1" needle="$2"; shift 2
+  local out
+  if out="$(render "$@" 2>&1)"; then
+    fail "$label: render unexpectedly succeeded"
+  fi
+  if ! grep -Fq -- "$needle" <<<"$out"; then
+    echo "--- output ---" >&2
+    printf '%s\n' "$out" >&2
+    fail "$label: failure did not mention '$needle'"
   fi
 }
 
@@ -257,5 +271,63 @@ fi
 if doc_for_kind RoleBinding <<<"$sync_rbac" >/dev/null 2>&1; then
   fail "rbac-sync companion must not render a RoleBinding"
 fi
+
+# Fail-closed NetworkPolicy: no 0.0.0.0/0 / ::/0 by default; opt-in only.
+out="$(render)"
+assert_absent "$out" 'ipBlock: { cidr: 0.0.0.0/0 }' "netpol default: no 0.0.0.0/0"
+assert_absent "$out" 'ipBlock: { cidr: ::/0 }' "netpol default: no ::/0"
+assert_contains "$out" 'ipBlock: { cidr: 10.96.0.0/12 }' "netpol default: apiserver CIDR"
+assert_contains "$out" 'ipBlock: { cidr: 10.0.0.0/8 }' "netpol default: hub CIDR"
+
+out="$(render --set networkPolicy.allowAnyEgress=true)"
+assert_contains "$out" 'ipBlock: { cidr: 0.0.0.0/0 }' "netpol allowAnyEgress: opt-in 0.0.0.0/0"
+
+# Strict CIDR validation on explicit apiserver/hub values.
+out="$(render --set 'networkPolicy.hubCidrs={fd00::/64}' --set 'networkPolicy.apiserverCidrs={2001:db8:1:2:3:4:5:6/64}')"
+assert_contains "$out" 'ipBlock: { cidr: fd00::/64 }' "netpol list: compressed IPv6"
+assert_contains "$out" 'ipBlock: { cidr: 2001:db8:1:2:3:4:5:6/64 }' "netpol list: 8-group IPv6"
+assert_render_fails "cidr apiserver bogus" 'networkPolicy.apiserverCidrs' --set networkPolicy.apiserverCidr=bogus
+assert_render_fails "cidr apiserver v4 prefix" 'networkPolicy.apiserverCidrs' --set 'networkPolicy.apiserverCidrs={10.0.0.0/33}'
+assert_render_fails "cidr apiserver v4 octet" 'networkPolicy.apiserverCidrs' --set 'networkPolicy.apiserverCidrs={10.0.0.256/24}'
+assert_render_fails "cidr hub v6 prefix" 'networkPolicy.hubCidrs' --set networkPolicy.hubCidr=fd00::/129
+assert_render_fails "cidr hub v6 double ::" 'networkPolicy.hubCidrs' --set 'networkPolicy.hubCidrs={1::2::3/64}'
+assert_render_fails "cidr hub v6 too few groups" 'networkPolicy.hubCidrs' --set 'networkPolicy.hubCidrs={1:2:3:4:5:6:7/64}'
+assert_render_fails "cidr hub whitespace" 'networkPolicy.hubCidrs' --set-string 'networkPolicy.hubCidr=10.0.0.0 /8'
+assert_render_fails "cidr hub zone" 'networkPolicy.hubCidrs' --set 'networkPolicy.hubCidrs={fe80::1%eth0/64}'
+assert_render_fails "cidr apiserver injection" 'networkPolicy.apiserverCidrs' --set 'networkPolicy.apiserverCidr=10.0.0.0/8;22'
+assert_render_fails "cidr hubCidrs non-list" 'networkPolicy.hubCidrs' --set-string 'networkPolicy.hubCidrs=10.0.0.0/8'
+assert_render_fails "cidr apiserverCidrs non-list" 'networkPolicy.apiserverCidrs' --set-string 'networkPolicy.apiserverCidrs=10.0.0.0/8'
+
+# Catch-all (prefix length 0 for either family) refused unless allowAnyEgress.
+assert_render_fails "cidr catch-all apiserver 0.0.0.0/0" 'networkPolicy.allowAnyEgress' --set networkPolicy.apiserverCidr=0.0.0.0/0
+assert_render_fails "cidr catch-all hub ::/0" 'networkPolicy.allowAnyEgress' --set networkPolicy.hubCidr=::/0
+assert_render_fails "cidr catch-all hub 10.0.0.0/0" 'networkPolicy.allowAnyEgress' --set networkPolicy.hubCidr=10.0.0.0/0
+assert_render_fails "cidr catch-all hub fd00::/0" 'networkPolicy.allowAnyEgress' --set 'networkPolicy.hubCidrs={fd00::/0}'
+out="$(render --set networkPolicy.allowAnyEgress=true --set networkPolicy.hubCidr=10.0.0.0/0)"
+assert_contains "$out" 'ipBlock: { cidr: 0.0.0.0/0 }' "netpol catch-all opt-in: 0.0.0.0/0"
+assert_render_fails "cidr malformed with allowAnyEgress" 'networkPolicy.apiserverCidrs' --set networkPolicy.allowAnyEgress=true --set networkPolicy.apiserverCidr=bogus
+
+# Boolean networkPolicy flags reject non-bool values (e.g. string "true").
+assert_render_fails "bool allowAnyEgress string" 'networkPolicy.allowAnyEgress' --set-string 'networkPolicy.allowAnyEgress=true'
+assert_render_fails "bool autoDetect string" 'networkPolicy.autoDetect' --set-string 'networkPolicy.autoDetect=false'
+
+# Image reference: image.digest (sha256:<64 lowercase hex>) pins agent and
+# rbac-sync companion by digest and ignores image.tag; malformed fails.
+digest="sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+out="$(render)"
+assert_contains "$out" "image: \"ghcr.io/weftplane/weftplane-agent:v${app_version}\"" "default image tag"
+
+out="$(render --set image.tag=1.2.3 --set "image.digest=$digest" --set rbacSync.enabled=true)"
+assert_contains "$out" "image: \"ghcr.io/weftplane/weftplane-agent@$digest\"" "digest image"
+[ "$(grep -c "ghcr.io/weftplane/weftplane-agent@$digest" <<<"$out")" = "2" ] \
+  || fail "digest image: expected agent and rbac-sync companion pinned by digest"
+assert_absent "$out" 'weftplane-agent:1.2.3' "digest image: tag ignored"
+
+for bad in "sha256:xyz" "sha256:ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef0123456789" "sha512:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"; do
+  if render --set "image.digest=$bad" >/dev/null 2>&1; then
+    fail "malformed digest '$bad': render unexpectedly succeeded"
+  fi
+done
 
 echo "agent rbac-sync assertions passed"

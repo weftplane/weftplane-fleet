@@ -13,16 +13,27 @@ caller pin accepts only `sa/core`.
 ## Install and version
 
 ```sh
-helm pull oci://ghcr.io/weftplane/weftplane-fleet --version 1.0.5
-helm install weftplane-fleet oci://ghcr.io/weftplane/weftplane-fleet --version 1.0.5 \
+helm pull oci://ghcr.io/weftplane/weftplane-fleet --version 1.0.6
+helm install weftplane-fleet oci://ghcr.io/weftplane/weftplane-fleet --version 1.0.6 \
   -n weftplane-system \
   --set signingKey.secretName=<signing-key-secret> \
   --set apiTLS.existingSecret=<api-tls-secret>
 ```
 
-Chart version and `appVersion` are both `1.0.5` (image tag defaults to
-`v1.0.5`; production installs pin a digest). The agent has its own chart:
-`oci://ghcr.io/weftplane/weftplane-agent` (`--version 1.0.5`).
+Chart version and `appVersion` are both `1.0.6` (image tag defaults to
+`v1.0.6` when `image.digest` is empty). Production installs pin a digest
+with `--set image.digest=sha256:<64 hex>`: when set the pod image renders as
+`<image.repository>@<digest>` (tag ignored) and a malformed digest fails the
+render. The chart's NetworkPolicy is fail-closed: no apiserver egress rule
+renders until `networkPolicy.allowEgressCIDRs` is pinned (update the install
+command above with `--set 'networkPolicy.allowEgressCIDRs={<cidr>,...}'`,
+add `networkPolicy.apiserverPodPorts={6443}` on post-DNAT CNIs such as
+Calico/Canal, or opt into `networkPolicy.allowAnyEgress=true` for
+development). Entries are strictly validated IPv4/IPv6 `<ip>/<prefix>`
+CIDRs; catch-all `/0` entries are refused unless `allowAnyEgress` is the
+boolean `true` (a string `"true"` fails the render). Core 9443 and cluster
+DNS egress always render. The agent has its own chart:
+`oci://ghcr.io/weftplane/weftplane-agent` (`--version 1.0.6`).
 
 ## Metrics and probes
 
@@ -112,8 +123,37 @@ setting either to `null` omits that `securityContext` from the rendered pod.
 - Deleting the state ConfigMap (`weftplane-fleet-state`) resets fleet
   state — registry rows are gone and clusters must be re-seeded via
   ClusterRegistry/Update (Fleet RBAC cannot recreate the object).
-- `networkPolicy.apiserverPodPorts` — default `[6443]`. Fleet allows egress
-  to `0.0.0.0/0` TCP on port 443 (apiserver Service) plus each listed port
-  (apiserver pod port; post-DNAT CNIs such as Calico/Canal enforce after
-  kube-proxy DNATs the Service IP to node address port 6443). Set `[]` to omit
-  the extra port rule; Core 9443 and DNS egress are unchanged.
+- `networkPolicy.*` — fail-closed default-deny: the CIDR list defaults to
+  `[]` and the any-destination opt-in defaults to `false`, so the default
+  render has **no** apiserver ipBlock egress rule (only Core 9443 and cluster
+  DNS egress render). `networkPolicy.allowEgressCIDRs` (default `[]`) is the
+  explicit list of destination CIDRs for kube-apiserver egress — TCP 443
+  (pre-DNAT Service VIP) and any `networkPolicy.apiserverPodPorts` below.
+  Each entry must be a strict IPv4/IPv6 `<ip>/<prefix>` CIDR string with no
+  whitespace or zone: IPv4 is 4 decimal octets 0–255 with prefix 0–32; IPv6
+  is 1–4 hex-digit groups with at most one `::` (fewer than 8 groups with
+  `::`, exactly 8 without) and prefix 0–128. Malformed entries fail the
+  render; valid entries are deduplicated. A prefix length of 0 (any
+  `<addr>/0`, not just `0.0.0.0/0`/`::/0`) is catch-all and is refused
+  unless `networkPolicy.allowAnyEgress=true` (the error names
+  `fleet.networkPolicy.allowAnyEgress` in the umbrella). `networkPolicy.allowAnyEgress`
+  (default `false`, must be a boolean — a string `"true"` fails the render)
+  opts into rendering `0.0.0.0/0` as the destination and accepting catch-all
+  entries (development only; pin `allowEgressCIDRs` in production). An
+  empty/false pair renders no rule; with destinations configured, one
+  ipBlock rule per CIDR carries TCP 443 plus each `apiserverPodPorts` entry.
+  `networkPolicy.apiserverPodPorts` (default `[]`, integer ports 1..65535,
+  render-time validated) allows TCP egress to the apiserver **pod** port for
+  post-DNAT CNIs such as Calico/Canal where the Service IP DNATs to node
+  port 6443 — rules render only when ports **and** at least one destination
+  (`allowEgressCIDRs` non-empty or `allowAnyEgress=true`) are present; pin
+  `allowEgressCIDRs` to the node/pod destination IPs, not just the Service
+  VIP. Core 9443 and DNS egress are unchanged and always pinned.
+  `networkPolicy.enabled` must also be a real boolean (a string, null, or
+  other non-boolean value fails the render). Setting
+  `networkPolicy.enabled=false` (for clusters with an external default-deny
+  policy) omits the NetworkPolicy and skips CIDR/opt-in validation.
+- `image.digest` — optional `sha256:<64 lowercase hex>` image pin. When set
+  the container renders `<image.repository>@<digest>` (tag ignored and the
+  pod runs the digest); malformed values fail the render. Empty (default)
+  keeps the existing `<repository>:<tag>` behavior (tag default `v1.0.6`).

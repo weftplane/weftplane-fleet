@@ -9,6 +9,25 @@ app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
 app.kubernetes.io/managed-by: {{ .Release.Service }}
 {{- end -}}
 
+{{- /*
+Container image reference: image.digest (sha256:<64 lowercase hex>) pins
+by digest and ignores image.tag; malformed digests fail the render. Empty
+digest keeps the tag form (default v<appVersion>). Used by the agent and
+the opt-in rbac-sync companion (same image).
+*/ -}}
+{{- define "weftplane-agent.image" -}}
+{{- $repo := .Values.image.repository -}}
+{{- $digest := .Values.image.digest | default "" -}}
+{{- if $digest -}}
+{{- if not (regexMatch "^sha256:[0-9a-f]{64}$" (toString $digest)) -}}
+{{- fail (printf "image.digest must be sha256:<64 lowercase hex>, got %q" (toString $digest)) -}}
+{{- end -}}
+{{- printf "%s@%s" $repo (toString $digest) -}}
+{{- else -}}
+{{- printf "%s:%s" $repo (.Values.image.tag | default (printf "v%s" .Chart.AppVersion)) -}}
+{{- end -}}
+{{- end -}}
+
 {{/*
 Hub endpoint: explicit value wins; empty ⇒ the in-cluster Core Service.
 The Service DNS default only resolves when the agent runs in the same
@@ -23,24 +42,143 @@ cluster as Core (single-cluster / T2 dev); remote hubs MUST set it.
 {{- end -}}
 
 {{/*
-Explicit apiserver CIDR(s) as a JSON list; empty entries are dropped and an
-empty list means "not set" (auto-detect may take over). apiserverCidrs wins
-over the legacy singular apiserverCidr.
+Strict CIDR validation shared by the explicit and resolved apiserver/hub
+lists. Input dict: cidrs (list), allowAnyEgress (must be bool), key (value
+path used in error messages). Entries are validated as <ip>/<prefix> with no
+whitespace or zone: IPv4 = 4 decimal octets 0..255, prefix 0..32; IPv6 =
+1..4 hex-digit groups, at most one "::" (fewer than 8 groups with "::",
+exactly 8 without), prefix 0..128. A prefix length of 0 (any <addr>/0) is
+catch-all and is refused unless allowAnyEgress=true. Empty/nil entries are
+skipped. Returns a JSON list of validated, deduplicated CIDRs.
 */}}
-{{- define "weftplane-agent.explicitApiserverCidrs" -}}
+{{- define "weftplane-agent.validateCIDRs" -}}
+{{- if not (kindIs "bool" .allowAnyEgress) -}}
+{{- fail (printf "weftplane-agent: networkPolicy.allowAnyEgress must be a boolean (true/false), got %s" (kindOf .allowAnyEgress)) -}}
+{{- end -}}
+{{- $allowAny := .allowAnyEgress -}}
+{{- $key := .key -}}
 {{- $out := list -}}
-{{- range (.Values.networkPolicy.apiserverCidrs | default list) -}}
-{{- $cidr := trim (toString .) -}}
-{{- if $cidr -}}
-{{- $out = append $out $cidr -}}
+{{- range $item := .cidrs -}}
+{{- if not (kindIs "invalid" $item) -}}
+{{- $c := trim (toString $item) -}}
+{{- if ne $c "" -}}
+{{- $parts := splitList "/" $c -}}
+{{- if ne (len $parts) 2 -}}
+{{- fail (printf "weftplane-agent: %s entry %q must be an IPv4/IPv6 CIDR (address/prefix)" $key $c) -}}
+{{- end -}}
+{{- $addr := index $parts 0 -}}
+{{- $prefix := index $parts 1 -}}
+{{- if not (regexMatch "^[0-9]{1,3}$" $prefix) -}}
+{{- fail (printf "weftplane-agent: %s entry %q has an invalid prefix length" $key $c) -}}
+{{- end -}}
+{{- $prefixNum := atoi $prefix -}}
+{{- if contains ":" $addr -}}
+{{- if not (regexMatch "^[0-9A-Fa-f:]+$" $addr) -}}
+{{- fail (printf "weftplane-agent: %s entry %q is not a valid IPv6 CIDR" $key $c) -}}
+{{- end -}}
+{{- if or (contains ":::" $addr) (and (hasPrefix ":" $addr) (not (hasPrefix "::" $addr))) (and (hasSuffix ":" $addr) (not (hasSuffix "::" $addr))) -}}
+{{- fail (printf "weftplane-agent: %s entry %q is not a valid IPv6 CIDR" $key $c) -}}
+{{- end -}}
+{{- $dbl := splitList "::" $addr -}}
+{{- if gt (len $dbl) 2 -}}
+{{- fail (printf "weftplane-agent: %s entry %q has more than one IPv6 :: compression" $key $c) -}}
+{{- end -}}
+{{- $groups := 0 -}}
+{{- range $g := splitList ":" $addr -}}
+{{- if ne $g "" -}}
+{{- if not (regexMatch "^[0-9A-Fa-f]{1,4}$" $g) -}}
+{{- fail (printf "weftplane-agent: %s entry %q is not a valid IPv6 CIDR (groups must be 1-4 hex digits)" $key $c) -}}
+{{- end -}}
+{{- $groups = add $groups 1 -}}
 {{- end -}}
 {{- end -}}
-{{- if not $out -}}
-{{- with .Values.networkPolicy.apiserverCidr -}}
-{{- $out = list (trim (toString .)) -}}
+{{- if eq (len $dbl) 2 -}}
+{{- if ge $groups 8 -}}
+{{- fail (printf "weftplane-agent: %s entry %q has too many IPv6 groups for a :: compression (must be fewer than 8)" $key $c) -}}
+{{- end -}}
+{{- else -}}
+{{- if ne $groups 8 -}}
+{{- fail (printf "weftplane-agent: %s entry %q must have exactly 8 IPv6 groups (or one :: compression)" $key $c) -}}
+{{- end -}}
+{{- end -}}
+{{- if gt $prefixNum 128 -}}
+{{- fail (printf "weftplane-agent: %s entry %q has an IPv6 prefix out of range (0..128)" $key $c) -}}
+{{- end -}}
+{{- else -}}
+{{- $octets := splitList "." $addr -}}
+{{- if ne (len $octets) 4 -}}
+{{- fail (printf "weftplane-agent: %s entry %q is not a valid IPv4 CIDR" $key $c) -}}
+{{- end -}}
+{{- range $octet := $octets -}}
+{{- if or (not (regexMatch "^[0-9]{1,3}$" $octet)) (gt (atoi $octet) 255) -}}
+{{- fail (printf "weftplane-agent: %s entry %q is not a valid IPv4 CIDR" $key $c) -}}
+{{- end -}}
+{{- end -}}
+{{- if gt $prefixNum 32 -}}
+{{- fail (printf "weftplane-agent: %s entry %q has an IPv4 prefix out of range (0..32)" $key $c) -}}
+{{- end -}}
+{{- end -}}
+{{- if eq $prefixNum 0 -}}
+{{- if not $allowAny -}}
+{{- fail (printf "weftplane-agent: %s entry %q is a catch-all (/0) CIDR. Set networkPolicy.allowAnyEgress=true to opt into unrestricted egress, or pin narrower CIDRs." $key $c) -}}
+{{- end -}}
+{{- end -}}
+{{- if not (has $c $out) -}}
+{{- $out = append $out $c -}}
+{{- end -}}
+{{- end -}}
 {{- end -}}
 {{- end -}}
 {{- toJson $out -}}
+{{- end -}}
+
+{{/*
+Type-check the boolean networkPolicy flags (a string "true"/"false" must not
+silently behave as a boolean).
+*/}}
+{{- define "weftplane-agent.checkNetworkPolicyTypes" -}}
+{{- if not (kindIs "bool" .Values.networkPolicy.allowAnyEgress) -}}
+{{- fail (printf "weftplane-agent: networkPolicy.allowAnyEgress must be a boolean (true/false), got %s" (kindOf .Values.networkPolicy.allowAnyEgress)) -}}
+{{- end -}}
+{{- if not (kindIs "bool" .Values.networkPolicy.autoDetect) -}}
+{{- fail (printf "weftplane-agent: networkPolicy.autoDetect must be a boolean (true/false), got %s" (kindOf .Values.networkPolicy.autoDetect)) -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
+Explicit apiserver CIDR(s) as a JSON list of validated CIDRs; empty entries
+are dropped and an empty list means "not set" (auto-detect may take over).
+apiserverCidrs wins over the legacy singular apiserverCidr.
+*/}}
+{{- define "weftplane-agent.explicitApiserverCidrs" -}}
+{{- $vals := .Values.networkPolicy.apiserverCidrs -}}
+{{- if kindIs "invalid" $vals -}}
+{{- $vals = list -}}
+{{- else if not (kindIs "slice" $vals) -}}
+{{- fail (printf "weftplane-agent: networkPolicy.apiserverCidrs must be a list of IPv4/IPv6 CIDRs, got %s" (kindOf $vals)) -}}
+{{- end -}}
+{{- $collected := list -}}
+{{- range $vals -}}
+{{- if not (kindIs "invalid" .) -}}
+{{- $cidr := trim (toString .) -}}
+{{- if $cidr -}}
+{{- $collected = append $collected $cidr -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- if not $collected -}}
+{{- $legacy := .Values.networkPolicy.apiserverCidr -}}
+{{- if not (kindIs "invalid" $legacy) -}}
+{{- if not (kindIs "string" $legacy) -}}
+{{- fail (printf "weftplane-agent: networkPolicy.apiserverCidr must be an IPv4/IPv6 CIDR string, got %s" (kindOf $legacy)) -}}
+{{- end -}}
+{{- $s := trim $legacy -}}
+{{- if $s -}}
+{{- $collected = list $s -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- include "weftplane-agent.validateCIDRs" (dict "cidrs" $collected "allowAnyEgress" .Values.networkPolicy.allowAnyEgress "key" "networkPolicy.apiserverCidrs") -}}
 {{- end -}}
 
 {{/*
@@ -70,7 +208,7 @@ and the validate helper fails the render with the values to set.
 {{- end -}}
 {{- end -}}
 {{- end -}}
-{{- toJson (uniq $cidrs) -}}
+{{- include "weftplane-agent.validateCIDRs" (dict "cidrs" (uniq $cidrs) "allowAnyEgress" .Values.networkPolicy.allowAnyEgress "key" "networkPolicy.apiserverCidrs (auto-detected)") -}}
 {{- else -}}
 []
 {{- end -}}
@@ -93,24 +231,39 @@ InternalIP is the post-DNAT destination the CNI sees).
 {{- end -}}
 
 {{/*
-Explicit hub CIDR(s) as a JSON list; empty entries are dropped and an empty
-list means "not set" (auto-detect may take over). hubCidrs wins over the
-legacy singular hubCidr.
+Explicit hub CIDR(s) as a JSON list of validated CIDRs; empty entries are
+dropped and an empty list means "not set" (auto-detect may take over).
+hubCidrs wins over the legacy singular hubCidr.
 */}}
 {{- define "weftplane-agent.explicitHubCidrs" -}}
-{{- $out := list -}}
-{{- range (.Values.networkPolicy.hubCidrs | default list) -}}
+{{- $vals := .Values.networkPolicy.hubCidrs -}}
+{{- if kindIs "invalid" $vals -}}
+{{- $vals = list -}}
+{{- else if not (kindIs "slice" $vals) -}}
+{{- fail (printf "weftplane-agent: networkPolicy.hubCidrs must be a list of IPv4/IPv6 CIDRs, got %s" (kindOf $vals)) -}}
+{{- end -}}
+{{- $collected := list -}}
+{{- range $vals -}}
+{{- if not (kindIs "invalid" .) -}}
 {{- $cidr := trim (toString .) -}}
 {{- if $cidr -}}
-{{- $out = append $out $cidr -}}
+{{- $collected = append $collected $cidr -}}
 {{- end -}}
 {{- end -}}
-{{- if not $out -}}
-{{- with .Values.networkPolicy.hubCidr -}}
-{{- $out = list (trim (toString .)) -}}
+{{- end -}}
+{{- if not $collected -}}
+{{- $legacy := .Values.networkPolicy.hubCidr -}}
+{{- if not (kindIs "invalid" $legacy) -}}
+{{- if not (kindIs "string" $legacy) -}}
+{{- fail (printf "weftplane-agent: networkPolicy.hubCidr must be an IPv4/IPv6 CIDR string, got %s" (kindOf $legacy)) -}}
+{{- end -}}
+{{- $s := trim $legacy -}}
+{{- if $s -}}
+{{- $collected = list $s -}}
 {{- end -}}
 {{- end -}}
-{{- toJson $out -}}
+{{- end -}}
+{{- include "weftplane-agent.validateCIDRs" (dict "cidrs" $collected "allowAnyEgress" .Values.networkPolicy.allowAnyEgress "key" "networkPolicy.hubCidrs") -}}
 {{- end -}}
 
 {{/*
@@ -164,7 +317,7 @@ Explicit hubCidrs/hubCidr ALWAYS win. Otherwise, when autoDetect is on:
 {{- end -}}
 {{- end -}}
 {{- end -}}
-{{- toJson (uniq $cidrs) -}}
+{{- include "weftplane-agent.validateCIDRs" (dict "cidrs" (uniq $cidrs) "allowAnyEgress" .Values.networkPolicy.allowAnyEgress "key" "networkPolicy.hubCidrs (auto-detected)") -}}
 {{- else -}}
 []
 {{- end -}}
@@ -232,6 +385,7 @@ and not derivable via lookup, then fails once with the full checklist.
 explicit values are required in that mode.
 */}}
 {{- define "weftplane-agent.validate" -}}
+{{- include "weftplane-agent.checkNetworkPolicyTypes" . -}}
 {{- $missing := list -}}
 {{- if not .Values.cluster.name -}}
 {{- $missing = append $missing "cluster.name — the cluster identity the bootstrap token was minted for (POST /v1/clusters)" -}}
@@ -242,6 +396,7 @@ empty) and by the Core-pod lookup for auto-detected hub CIDRs. A remote hub
 with an explicit endpoint + explicit hubCidr(s) does not need it.
 */ -}}
 {{- $hubExplicit := include "weftplane-agent.explicitHubCidrs" . | fromJsonArray -}}
+{{- $_ := include "weftplane-agent.explicitApiserverCidrs" . -}}
 {{- $hubAuto := and .Values.networkPolicy.autoDetect (not $hubExplicit) (not .Values.networkPolicy.allowAnyEgress) -}}
 {{- if and (not .Values.hub.namespace) (or (not .Values.hub.endpoint) $hubAuto) -}}
 {{- $missing = append $missing "hub.namespace — namespace Core runs in (needed for the in-cluster endpoint default or hub-CIDR auto-detection; weftplane-system for the umbrella install)" -}}
@@ -252,13 +407,6 @@ with an explicit endpoint + explicit hubCidr(s) does not need it.
 {{- if not .Values.networkPolicy.allowAnyEgress -}}
 {{- $apiserver := include "weftplane-agent.apiserverCidrs" . | fromJsonArray -}}
 {{- $hub := include "weftplane-agent.hubCidrs" . | fromJsonArray -}}
-{{- $all := concat $apiserver $hub -}}
-{{- if has "0.0.0.0/0" $all -}}
-{{- fail "weftplane-agent: 0.0.0.0/0 is a catch-all apiserver/hub CIDR. Set networkPolicy.allowAnyEgress=true to opt into unrestricted egress, or pin narrower CIDRs." -}}
-{{- end -}}
-{{- if has "::/0" $all -}}
-{{- fail "weftplane-agent: ::/0 is a catch-all apiserver/hub CIDR. Set networkPolicy.allowAnyEgress=true to opt into unrestricted egress, or pin narrower CIDRs." -}}
-{{- end -}}
 {{- if not $apiserver -}}
 {{- $missing = append $missing "networkPolicy.apiserverCidr or networkPolicy.apiserverCidrs — control-plane node InternalIP(s) as /32 CIDRs (autoDetect could not read Nodes)" -}}
 {{- end -}}

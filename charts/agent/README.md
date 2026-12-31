@@ -10,8 +10,8 @@ runs in each workload cluster (no inbound ports; see
 ## Install and version
 
 ```sh
-helm pull oci://ghcr.io/weftplane/weftplane-agent --version 1.0.5
-helm install weftplane-agent oci://ghcr.io/weftplane/weftplane-agent --version 1.0.5 \
+helm pull oci://ghcr.io/weftplane/weftplane-agent --version 1.0.6
+helm install weftplane-agent oci://ghcr.io/weftplane/weftplane-agent --version 1.0.6 \
   -n weftplane-agent --create-namespace \
   --set cluster.name=<registered-cluster-name> \
   --set hub.endpoint=<hub-host>:9443
@@ -23,10 +23,13 @@ T2 dev) omit `hub.endpoint` to use the default
 when Core runs outside `weftplane-system` (see `hub.endpoint` below). Every
 remote-hub install MUST pass `hub.endpoint`.
 
-Chart version and `appVersion` are both `1.0.5` (image tag defaults to
-`v1.0.5`; production installs pin a digest). On a live install the chart
-derives missing network CIDRs and the default StorageClass via Helm
-`lookup`; `helm template` / client dry-run has no cluster, so pass explicit
+Chart version and `appVersion` are both `1.0.6` (image tag defaults to
+`v1.0.6` when `image.digest` is empty). Production installs pin a digest
+with `--set image.digest=sha256:<64 hex>`: when set the agent and opt-in
+`rbac-sync` companion render `<image.repository>@<digest>` (tag ignored) and
+a malformed digest fails the render. On a live install the chart derives
+missing network CIDRs and the default StorageClass via Helm `lookup`; `helm
+template` / client dry-run has no cluster, so pass explicit
 `networkPolicy.apiserverCidr`, `networkPolicy.hubCidr` and
 `credentials.storageClass` there (see Auto-detection below).
 
@@ -109,9 +112,27 @@ derives missing network CIDRs and the default StorageClass via Helm
 - `networkPolicy.apiserverCidr(s)` / `hubCidr(s)` — egress pins; explicit
   values win over auto-detection, otherwise `networkPolicy.autoDetect`
   derives them, and the render fails (with the values to set) if neither is
-  available. Empty-string list entries are ignored. `0.0.0.0/0` / `::/0` is
-  refused unless `networkPolicy.allowAnyEgress: true` (the explicit opt-in),
-  and `allowAnyEgress: true` takes precedence over explicit CIDRs (see below).
+  available. The chart is fail-closed by default: `networkPolicy.apiserverCidrs`
+  and `networkPolicy.hubCidrs` default to `[]`, `networkPolicy.allowAnyEgress`
+  defaults to `false`, and no `0.0.0.0/0` rule is ever rendered by default.
+  `apiserverCidrs`/`hubCidrs` must be lists of CIDR strings (a scalar string
+  fails the render) and `apiserverCidr`/`hubCidr` strings; empty-string and
+  null list entries are ignored. Every explicit entry is strictly validated
+  as `<ip>/<prefix>` with no whitespace or zone: IPv4 is 4 decimal octets
+  0–255 with prefix 0–32; IPv6 is 1–4 hex-digit groups with at most one `::`
+  (fewer than 8 groups with `::`, exactly 8 without) and prefix 0–128;
+  malformed entries fail the render. A prefix length of 0 (any `<addr>/0`,
+  not just `0.0.0.0/0`/`::/0`) is catch-all and is refused unless
+  `networkPolicy.allowAnyEgress: true` (the explicit opt-in). `autoDetect`
+  and `allowAnyEgress` must be booleans (a string `"true"`/`"false"` fails
+  the render). `allowAnyEgress: true` takes precedence over explicit CIDRs
+  (see below), and catch-all entries are accepted in that mode.
+- `image.digest` — optional `sha256:<64 lowercase hex>` image pin. When set
+  the container renders `<image.repository>@<digest>` (tag ignored and the
+  pod runs the digest); malformed values fail the render. Empty (default)
+  keeps the existing `<repository>:<tag>` behavior (tag default `v1.0.6`).
+  Applies to the agent Deployment and the opt-in `rbac-sync` companion
+  (same image).
 
 ## Auto-detection (`networkPolicy.autoDetect`, default `true`)
 
@@ -143,7 +164,8 @@ convenience, never an override. Two caveats:
 **`networkPolicy.allowAnyEgress: true` takes precedence over explicit
 CIDRs.** In that mode the apiserver and hub egress rules collapse to a
 single `0.0.0.0/0` rule (the kube-system DNS rule stays pinned), so explicit
-`apiserverCidr(s)` / `hubCidr(s)` are ignored rather than honored. Use it
+`apiserverCidr(s)` / `hubCidr(s)` are ignored rather than honored (they are
+still format-validated, and catch-all `/0` entries are accepted). Use it
 only for exotic networking where the pinned CIDRs cannot be determined.
 
 `networkPolicy.apiserverPort` is conditional when unset: `443` when explicit

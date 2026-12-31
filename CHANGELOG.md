@@ -3,6 +3,64 @@
 Multi-cluster fleet control: AgentFleet placement, wave rollouts, and the
 weft agent.
 
+## v1.0.6 (2026-12-31)
+
+Release train: fail-closed NetworkPolicy egress defaults in both charts (allowEgressCIDRs/allowAnyEgress, apiserverPodPorts default [], strict CIDR validation, boolean type-checks), optional image.digest in both charts, docs and chart-test updates, and migration to the shared component-release.yml workflow that guards both charts.
+
+Fail-closed NetworkPolicy egress defaults (design-fleet §7.6/§9.1): the fleet
+chart no longer renders `0.0.0.0/0` apiserver egress by default. New values
+`networkPolicy.allowEgressCIDRs: []` (explicit IPv4/IPv6 destination CIDRs) and
+`networkPolicy.allowAnyEgress: false` (development-only `0.0.0.0/0` opt-in);
+`networkPolicy.apiserverPodPorts` now defaults to `[]` (was `[6443]`). The
+apiserver egress rules render only when at least one destination exists
+(`allowEgressCIDRs` non-empty or `allowAnyEgress: true`): one ipBlock rule per
+CIDR carrying TCP 443 plus each `apiserverPodPorts` entry. Empty/false renders
+no apiserver rule (valid fail-closed render; Core 9443 and cluster DNS 53 egress
+still render). CIDR entries in both charts are strictly validated as
+`<ip>/<prefix>` with no whitespace or zone (IPv4: 4 decimal octets 0-255,
+prefix 0-32; IPv6: 1-4 hex-digit groups, at most one `::`, fewer than 8 groups
+with `::` / exactly 8 without, prefix 0-128), and malformed CIDRs or ports
+fail the render. A prefix length of 0 (any `<addr>/0`, not only
+`0.0.0.0/0`/`::/0`) is catch-all and is refused unless `allowAnyEgress` is the
+boolean `true` (the fleet error names the umbrella path
+`fleet.networkPolicy.allowAnyEgress`); when opted in, catch-all entries are
+accepted and format validation still applies. The boolean `networkPolicy` flags
+(`allowAnyEgress` in both charts; `autoDetect` in the agent chart; `enabled` in
+the fleet chart) reject non-bool values such as the string `"true"`, and the
+agent chart's `networkPolicy.apiserverCidrs`/`hubCidrs` must be lists and now
+receive the same strict CIDR validation (previously only exact
+`0.0.0.0/0`/`::/0` strings were checked). Installations that relied on
+implicit apiserver egress must pin `allowEgressCIDRs` to the apiserver/node
+destination CIDRs (and set `apiserverPodPorts: [6443]` on post-DNAT CNIs such
+as Calico/Canal), or opt into `allowAnyEgress: true` in development. The agent
+chart remains fail-closed by default (`networkPolicy.apiserverCidrs`/`hubCidrs`
+default `[]`, `allowAnyEgress: false`); its docs/README state the contract.
+
+Chart image digest support (`charts/fleet`, `charts/agent`): new optional
+`image.digest` (`sha256:<64 lowercase hex>`). When set, the container image
+renders as `repository@digest` (tag ignored); in the agent chart it applies to
+both the agent and the opt-in rbac-sync companion. Empty keeps the existing
+`repository:tag` form (tag defaults to `v<appVersion>`). A malformed digest
+fails the render.
+
+Docs and tests: design-fleet OQ4 now records fleet status/abort as shipped
+(Core v1.0.10 `GET /v1/workspaces/{workspace}/fleets[/{name}]` and
+`POST .../fleets/{name}:abort`; CLI v1.0.8 `fleet status` / `fleet abort`),
+and §7.6/§9.1/READMEs document the fail-closed keys and image digest. Chart
+render tests cover the new defaults, strict CIDR/catch-all/port validation, non-bool flag rejection, and digest pinning.
+
+Release workflow: `.github/workflows/release.yml` is now a thin caller of the
+shared `component-release.yml` reusable workflow in `weftplane/weftplane`
+(pinned to `release-actions-v1`). Each release first waits for a successful
+`ci.yml` push run on `main` for the tagged commit, then guards the tag
+against both chart versions (`charts/fleet`, `charts/agent`), keyless
+cosign-sign the `weftplane-fleet` and `weftplane-agent` images with SPDX JSON
+SBOM and SLSA-lite provenance attestations (verified in-workflow), keyless
+cosign-sign both OCI charts, and create a GitHub release with both chart packages
+attached (the previous workflow comment described signing as deliberately
+absent). Previously
+published artifacts are not retroactively signed.
+
 ## v1.0.5 (2026-12-30)
 
 Fleet namespace default alignment (standalone vs chart): the standalone
